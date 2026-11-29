@@ -249,10 +249,37 @@ class ProductionSmartTourGuideServer {
     const sessKey = String(body?.sessionId || 'anon');
     const langKey = String(body?.language || body?.lang || '').toLowerCase().trim();
     const stCode = String(body?.artifactContext?.code || '');
-    const inflightKey = rawQ ? `${sessKey}|${langKey}|${stCode}|${rawQ.toLowerCase()}` : null;
+
+    // Khi nhiều khách độc lập (phiên mới chưa có lịch sử) cùng hỏi 1 câu tại cùng thời điểm -> gộp chạy đúng 1 lượt AI rồi chia riêng session từng người!
+    const existingSess = sessKey !== 'anon' ? sessionManager.getSession(sessKey) : null;
+    const isFreshStandalone = !existingSess || (existingSess.turnCount === 0 && (!existingSess.history || existingSess.history.length === 0));
+    const inflightKey = rawQ
+      ? (isFreshStandalone ? `fresh|${langKey}|${stCode}|${rawQ.toLowerCase()}` : `${sessKey}|${langKey}|${stCode}|${rawQ.toLowerCase()}`)
+      : null;
 
     if (inflightKey && this.inFlightAsks.has(inflightKey)) {
-      return this.inFlightAsks.get(inflightKey);
+      const sharedRes = await this.inFlightAsks.get(inflightKey);
+      if (sharedRes && sharedRes.success && sharedRes.data && isFreshStandalone && sessKey !== 'anon' && sharedRes.data.sessionId !== sessKey) {
+        const callerSession = sessionManager.getOrCreateSession(sessKey);
+        if (callerSession.turnCount === 0) {
+          sessionManager.updateSession(callerSession.id, rawQ, sharedRes.data.reply, {
+            topic: sharedRes.data.subject || undefined,
+            topicName: sharedRes.data.subject || undefined,
+            intent: sharedRes.data.intent,
+            subIntent: sharedRes.data.subIntent,
+            aspect: sharedRes.data.aspect
+          });
+        }
+        return {
+          success: true,
+          data: {
+            ...sharedRes.data,
+            sessionId: callerSession.id,
+            isCoalesced: true
+          }
+        };
+      }
+      return sharedRes;
     }
 
     const runPromise = this._executeHandleAsk(body).finally(() => {
@@ -471,6 +498,10 @@ class ProductionSmartTourGuideServer {
     const phrasingKey = `${nlp.normalize(coreQuery)}|${language}${stationCodeKey}`;
     const previousPhrasings = this.getRecentPhrasings(phrasingKey);
     const savedBase = this.verifiedBaseReplies.get(phrasingKey);
+    const normCoreQ = nlp.normalize(coreQuery);
+    const sessionAlreadyAskedSame = (session.history || []).some(
+      h => h.role === 'user' && nlp.normalize(h.content || '') === normCoreQ
+    );
 
     const isSensitiveIntent = [
       INTENTS.OUT_OF_SCOPE,
@@ -494,7 +525,7 @@ class ProductionSmartTourGuideServer {
     ].includes(intent);
 
     const canReuseSavedLocal = (language === 'vi' || language === 'en') || groqPool.areAllCoolingDown(GROQ_MODEL_POOL);
-    if (savedBase && previousPhrasings.length > 0 && !followUp.isFollowUp && canReuseSavedLocal && !isSensitiveIntent) {
+    if (savedBase && previousPhrasings.length > 0 && sessionAlreadyAskedSame && !followUp.isFollowUp && canReuseSavedLocal && !isSensitiveIntent) {
       const assembledReply = (language === 'vi' || language === 'en')
         ? composeLocalHumanVariation({
             baseReply: savedBase.reply,
@@ -630,7 +661,11 @@ class ProductionSmartTourGuideServer {
       }
     }
 
-    const cachedItem = !GROQ_API_KEY
+    const hasPersonalConstraint = Boolean(
+      userProfileSignals?.timeConstraint || userProfileSignals?.hasElderly ||
+      userProfileSignals?.hasChildren || userProfileSignals?.hasWheelchair
+    );
+    const cachedItem = (!sessionAlreadyAskedSame && !followUp.isFollowUp && !hasPersonalConstraint)
       ? responseCache.get({
           query: rawQuestion + stationCodeKey,
           subject: subject || '',
@@ -640,7 +675,7 @@ class ProductionSmartTourGuideServer {
         })
       : null;
 
-    if (cachedItem && !followUp.isFollowUp && previousPhrasings.length === 0) {
+    if (cachedItem && !followUp.isFollowUp) {
       const resolvedTopicName = (subject && HISTORICAL_EXHIBITS[subject] ? HISTORICAL_EXHIBITS[subject].name : null) || topicName || 'Di tích Hỏa Lò';
       const resolvedTopicId = subject || topicId;
       sessionManager.updateSession(session.id, rawQuestion, cachedItem.reply, {

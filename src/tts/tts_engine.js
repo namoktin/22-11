@@ -416,7 +416,8 @@ class PluggableTtsEngine {
     this.trimPcmSilence = trimPcmSilence || ((b) => b);
     this.logEvent = logEvent || (() => {});
     this.pcmCache = new Map();
-    this.maxPcmCache = 800;
+    this.inflightPcm = new Map(); // Coalesce đồng thời nhiều request giống hệt nhau tránh gọi lặp ElevenLabs
+    this.maxPcmCache = 1500;
 
     // Trạng thái tự phục hồi cho ElevenLabs (cooldown khi chạm hạn mức hoặc lỗi xác thực, và tự nhận biết hỗ trợ pcm_16000)
     this.elevenLabsCooldownUntil = 0;
@@ -428,6 +429,7 @@ class PluggableTtsEngine {
     this.lastError = null;
     this.stats = {
       cacheHits: 0,
+      coalescedHits: 0,
       elevenLabsOk: 0,
       elevenLabsErrors: 0,
       elevenLabsRetries: 0,
@@ -520,6 +522,7 @@ class PluggableTtsEngine {
 
   clearCache() {
     this.pcmCache.clear();
+    this.inflightPcm.clear();
   }
 
   /**
@@ -842,6 +845,11 @@ class PluggableTtsEngine {
       return hit;
     }
 
+    if (this.inflightPcm.has(cacheKey)) {
+      this.stats.coalescedHits++;
+      return await this.inflightPcm.get(cacheKey);
+    }
+
     const storeCache = (buf) => {
       if (this.pcmCache.size >= this.maxPcmCache) {
         const oldest = this.pcmCache.keys().next().value;
@@ -850,32 +858,41 @@ class PluggableTtsEngine {
       this.pcmCache.set(cacheKey, buf);
     };
 
-    // 1. Ưu tiên ElevenLabs khi đã cấu hình API Key & không trong cooldown (tự giới hạn concurrency + retry lỗi quá luồng!)
-    if (useEL) {
-      try {
-        const elPcm = await this.synthesizeElevenLabsPcm(sanitized, code);
-        if (elPcm && elPcm.length > 100) {
-          this.stats.elevenLabsOk++;
-          this.lastError = null;
-          storeCache(elPcm);
-          return elPcm;
+    const jobPromise = (async () => {
+      // 1. Ưu tiên ElevenLabs khi đã cấu hình API Key & không trong cooldown (tự giới hạn concurrency + retry lỗi quá luồng!)
+      if (useEL) {
+        try {
+          const elPcm = await this.synthesizeElevenLabsPcm(sanitized, code);
+          if (elPcm && elPcm.length > 100) {
+            this.stats.elevenLabsOk++;
+            this.lastError = null;
+            storeCache(elPcm);
+            return elPcm;
+          }
+        } catch (err) {
+          this.stats.elevenLabsErrors++;
+          this.lastError = err.message;
+          this.logEvent('WARN', 'ElevenLabsTTS', 'Fallback sang Google TTS do lỗi ElevenLabs', { error: err.message, lang: code });
         }
-      } catch (err) {
-        this.stats.elevenLabsErrors++;
-        this.lastError = err.message;
-        this.logEvent('WARN', 'ElevenLabsTTS', 'Fallback sang Google TTS do lỗi ElevenLabs', { error: err.message, lang: code });
       }
-    }
 
-    // 2. Dự phòng Google TTS Keep-Alive (0 đồng, tự chia tiểu đoạn <= 180 ký tự và nối đủ 100%, KHÔNG cắt mất đuôi!)
-    const ggResult = await this.synthesizeGooglePcmFull(sanitized, ttsCode);
-    if (ggResult.pcm.length > 100) {
-      if (ggResult.complete) {
-        storeCache(ggResult.pcm);
+      // 2. Dự phòng Google TTS Keep-Alive (0 đồng, tự chia tiểu đoạn <= 180 ký tự và nối đủ 100%, KHÔNG cắt mất đuôi!)
+      const ggResult = await this.synthesizeGooglePcmFull(sanitized, ttsCode);
+      if (ggResult.pcm.length > 100) {
+        if (ggResult.complete) {
+          storeCache(ggResult.pcm);
+        }
+        return ggResult.pcm;
       }
-      return ggResult.pcm;
-    }
-    return Buffer.alloc(0);
+      return Buffer.alloc(0);
+    })().finally(() => {
+      if (this.inflightPcm.get(cacheKey) === jobPromise) {
+        this.inflightPcm.delete(cacheKey);
+      }
+    });
+
+    this.inflightPcm.set(cacheKey, jobPromise);
+    return await jobPromise;
   }
 
   /**
@@ -910,6 +927,17 @@ class PluggableTtsEngine {
         provider: useEL ? 'elevenlabs' : 'google_tts_fallback',
         isComplete: true,
         donePromise: Promise.resolve(hit)
+      };
+    }
+
+    if (this.inflightPcm.has(cacheKey)) {
+      this.stats.coalescedHits++;
+      const coalescedBuf = await this.inflightPcm.get(cacheKey);
+      return {
+        initialPcm: coalescedBuf,
+        provider: this.isElevenLabsActive() && coalescedBuf.length > 100 && useEL ? 'elevenlabs' : 'google_tts_fallback',
+        isComplete: true,
+        donePromise: Promise.resolve(coalescedBuf)
       };
     }
 
@@ -1072,8 +1100,13 @@ class PluggableTtsEngine {
       }
 
       return Buffer.concat(allParts);
-    })();
+    })().finally(() => {
+      if (this.inflightPcm.get(cacheKey) === donePromise) {
+        this.inflightPcm.delete(cacheKey);
+      }
+    });
 
+    this.inflightPcm.set(cacheKey, donePromise);
     return firstReadyPromise;
   }
 }

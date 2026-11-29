@@ -119,6 +119,8 @@ class RateLimiter {
       general: Number(process.env.RATE_LIMIT_GENERAL) || 120,
       voice: Number(process.env.RATE_LIMIT_VOICE) || 120,
       ble: Number(process.env.RATE_LIMIT_BLE) || 90,
+      voice_ip: Number(process.env.RATE_LIMIT_VOICE_IP) || 2400,
+      ble_ip: Number(process.env.RATE_LIMIT_BLE_IP) || 2400,
       admin: Number(process.env.RATE_LIMIT_ADMIN) || 30
     };
     const limit = customLimit || defaults[tier] || 120;

@@ -1825,7 +1825,21 @@ const server = http.createServer(async (req, res) => {
     } else if (pathname.startsWith('/api/beacons/') || pathname.startsWith('/api/auto-learning/') || pathname.startsWith('/api/devices/issue') || pathname.startsWith('/api/devices/revoke') || pathname === '/api/ble/calibrate') {
       tier = 'admin';
     }
-    const rl = rateLimiter.check(clientIp, tier);
+    let rl;
+    if (tier === 'voice' || tier === 'ble') {
+      const rawDevHeader = req.headers['x-device-id'] || parsedUrl.query.device_id || '';
+      const safeDevKey = String(rawDevHeader).replace(/[^a-zA-Z0-9_\-:.]/g, '').slice(0, 64);
+      if (safeDevKey) {
+        // Cho phép nhiều thiết bị đứng chung 1 Wi-Fi bảo tàng (cùng IP NAT) mà vẫn chặn từng thiết bị spam
+        const devRl = rateLimiter.check(`${clientIp}:dev:${safeDevKey}`, tier);
+        const ipRl = rateLimiter.check(clientIp, `${tier}_ip`);
+        rl = !devRl.allowed ? devRl : ipRl;
+      } else {
+        rl = rateLimiter.check(clientIp, tier);
+      }
+    } else {
+      rl = rateLimiter.check(clientIp, tier);
+    }
     res.setHeader('X-RateLimit-Limit', String(rl.limit));
     res.setHeader('X-RateLimit-Remaining', String(rl.remaining));
     if (!rl.allowed) {

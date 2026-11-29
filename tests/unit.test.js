@@ -1182,4 +1182,27 @@ test('PluggableTtsEngine first-byte streaming: resolves before EOF, keeps Int16 
   assert.equal(parseWavHeader(new Uint8Array(wavHdr.subarray(0, 20))), null);
   const parsedHdr = parseWavHeader(new Uint8Array(wavHdr));
   assert.deepEqual(parsedHdr, { channels: 1, sampleRate: 16000, bitsPerSample: 16, dataOffset: 44 });
+
+  // Kiểm tra in-flight coalescing trong PluggableTtsEngine: 5 yêu cầu đồng thời -> chỉ gọi ElevenLabs 1 lần!
+  const coalEngine = new PluggableTtsEngine({
+    env: { ELEVENLABS_API_KEY: 'sk_test_coal', ELEVENLABS_MODEL_ID: 'eleven_v3' },
+    decodeMp3ToPcm: async () => Buffer.alloc(800, 1),
+    trimPcmSilence: (b) => b
+  });
+  let elHits = 0;
+  coalEngine.callElevenLabsRaw = async (text, lang, fmt) => {
+    elHits++;
+    await new Promise(r => setTimeout(r, 40));
+    return { buffer: Buffer.alloc(1600, 9), outputFormat: fmt, voiceId: 'v_coal' };
+  };
+  const results = await Promise.all([
+    coalEngine.synthesizeToPcm('Xin chào bảo tàng Hỏa Lò.', 'vi'),
+    coalEngine.synthesizeToPcm('Xin chào bảo tàng Hỏa Lò.', 'vi'),
+    coalEngine.synthesizeToPcm('Xin chào bảo tàng Hỏa Lò.', 'vi'),
+    coalEngine.synthesizeToPcm('Xin chào bảo tàng Hỏa Lò.', 'vi'),
+    coalEngine.synthesizeToPcm('Xin chào bảo tàng Hỏa Lò.', 'vi')
+  ]);
+  assert.equal(elHits, 1, `Expected 1 upstream TTS call for 5 concurrent identical requests, got ${elHits}`);
+  assert.equal(coalEngine.stats.coalescedHits, 4);
+  for (const r of results) assert.equal(r.length, 1600);
 });

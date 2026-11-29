@@ -321,3 +321,75 @@ test('Integration 7: Progressive Chunk-1 streaming returns /api/hub/ask before C
     ttsEngine.clearCache();
   }
 });
+
+test('Integration 8: Shared Wi-Fi NAT rate-limit isolates per-device & 10 concurrent visitors coalesce TTS/AI cleanly', async () => {
+  const { ttsEngine, rateLimiter } = require('../server');
+  const origPref = ttsEngine.providerPref;
+  const origKey = ttsEngine.elevenLabsApiKey;
+  const origCall = ttsEngine.callElevenLabsRaw.bind(ttsEngine);
+  const origLimit = process.env.RATE_LIMIT_VOICE;
+
+  try {
+    rateLimiter.reset();
+    process.env.RATE_LIMIT_VOICE = '2';
+
+    // Hai thiết bị khác nhau dùng chung IP (Wi-Fi bảo tàng) -> mỗi máy đều gửi được tối đa 2 req/phút, máy A vượt trần 429 không làm rớt máy B!
+    const askFromDev = (devId) => request('POST', '/api/hub/ask', {
+      headers: { 'Content-Type': 'application/json', 'X-Device-Id': devId },
+      body: JSON.stringify({ device_id: devId, code: '002', language: 'vi', voice_text: 'Giờ mở cửa Hỏa Lò?' })
+    });
+    assert.equal((await askFromDev('WIFI_DEV_A')).status, 200);
+    assert.equal((await askFromDev('WIFI_DEV_A')).status, 200);
+    assert.equal((await askFromDev('WIFI_DEV_A')).status, 429, 'Per-device excess must be blocked');
+    assert.equal((await askFromDev('WIFI_DEV_B')).status, 200, 'Second visitor on same Wi-Fi IP must NOT be blocked by DEV_A');
+
+    // Khôi phục hạn mức & kiểm tra 10 người hỏi dồn cùng lúc 1 câu -> TTS & AI gộp luồng (không gọi ElevenLabs 10x!)
+    rateLimiter.reset();
+    process.env.RATE_LIMIT_VOICE = origLimit || '120';
+    ttsEngine.clearCache();
+    ttsEngine.providerPref = 'auto';
+    ttsEngine.elevenLabsApiKey = 'sk_mock_burst_coal';
+    ttsEngine.elevenLabsCooldownUntil = 0;
+    ttsEngine.elevenLabsSupportsPcm16k = true;
+
+    let elRawCalls = 0;
+    ttsEngine.callElevenLabsRaw = async (text, lang, fmt, opts) => {
+      elRawCalls++;
+      await new Promise(r => setTimeout(r, 35));
+      if (opts && typeof opts.onAudioChunk === 'function') {
+        opts.onAudioChunk(Buffer.alloc(1600, 17));
+        return { buffer: Buffer.alloc(1600, 17), outputFormat: fmt, voiceId: 'v_burst', streamed: true };
+      }
+      return { buffer: Buffer.alloc(1600, 18), outputFormat: fmt, voiceId: 'v_burst' };
+    };
+
+    const burstReqs = Array.from({ length: 10 }, (_, idx) =>
+      request('POST', '/api/hub/ask', {
+        headers: { 'Content-Type': 'application/json', 'X-Device-Id': `BURST_USER_${idx}` },
+        body: JSON.stringify({
+          device_id: `BURST_USER_${idx}`,
+          code: '002',
+          language: 'vi',
+          voice_text: 'Giá vé vào cổng Nhà tù Hỏa Lò bao nhiêu tiền?'
+        })
+      })
+    );
+    const burstRes = await Promise.all(burstReqs);
+    for (const r of burstRes) {
+      assert.equal(r.status, 200);
+      assert.ok(r.json.reply_text.includes('50.000'));
+    }
+    const totalChunks = burstRes[0].json.total_chunks || 1;
+    // Đợi ngắn cho các đoạn sau hoàn tất cache check
+    await new Promise(r => setTimeout(r, 120));
+    assert.ok(elRawCalls <= totalChunks * 2, `10 concurrent identical visitors should coalesce to <= ${totalChunks * 2} TTS calls (not ${10 * totalChunks}), saw ${elRawCalls}`);
+  } finally {
+    if (origLimit === undefined) delete process.env.RATE_LIMIT_VOICE;
+    else process.env.RATE_LIMIT_VOICE = origLimit;
+    rateLimiter.reset();
+    ttsEngine.callElevenLabsRaw = origCall;
+    ttsEngine.providerPref = origPref;
+    ttsEngine.elevenLabsApiKey = origKey;
+    ttsEngine.clearCache();
+  }
+});
