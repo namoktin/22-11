@@ -259,9 +259,14 @@ function handleBeaconTrigger(data) {
     targetCard.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
   }
 
-  const audioUrl = data.audio?.wav_url || data.audio?.url;
-  if (audioUrl) {
-    mainAudioPlayer.src = audioUrl;
+  const rawAudioUrl = data.audio?.wav_url || data.audio?.url;
+  if (rawAudioUrl) {
+    let safeAudioUrl = rawAudioUrl;
+    try {
+      const u = new URL(rawAudioUrl, window.location.href);
+      if (u.pathname.startsWith('/audio-stream/') || u.pathname.startsWith('/audio/')) safeAudioUrl = u.pathname + u.search;
+    } catch {}
+    mainAudioPlayer.src = safeAudioUrl;
     mainAudioPlayer.play().catch(e => console.log('Autoplay audio notice:', e));
   }
 }
@@ -701,7 +706,16 @@ function handleVoiceResponse(data) {
   document.getElementById('voiceReplyText').innerText = qPrompt + data.reply_text;
 
   // Luồng 1 FILE .WAV DUY NHẤT (Chunk 1 phát ngay, Chunk 2 nối thẳng vào cùng luồng PCM, không ngắt quãng!)
-  currentSingleAudioUrl = data.audio_wav_url || null;
+  let normalizedAudioUrl = data.audio_wav_url || null;
+  if (normalizedAudioUrl) {
+    try {
+      const parsedUrl = new URL(normalizedAudioUrl, window.location.href);
+      if (parsedUrl.pathname.startsWith('/audio-stream/') || parsedUrl.pathname.startsWith('/audio/')) {
+        normalizedAudioUrl = parsedUrl.pathname + parsedUrl.search;
+      }
+    } catch {}
+  }
+  currentSingleAudioUrl = normalizedAudioUrl;
   currentReplyId = currentSingleAudioUrl ? currentSingleAudioUrl.split('/').pop().replace(/\.wav$/i, '') : null;
   singleAudioEnded = false;
   currentVoiceChunks = data.chunks && data.chunks.length > 0

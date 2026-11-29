@@ -56,7 +56,11 @@
   function toSameOriginUrl(rawUrl) {
     try {
       const parsed = new URL(rawUrl, globalScope.location.href);
-      if (parsed.origin === globalScope.location.origin) {
+      if (
+        parsed.origin === globalScope.location.origin ||
+        parsed.pathname.startsWith('/audio-stream/') ||
+        parsed.pathname.startsWith('/audio/')
+      ) {
         return parsed.pathname + parsed.search;
       }
     } catch {}
