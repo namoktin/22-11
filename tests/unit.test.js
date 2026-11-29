@@ -1110,6 +1110,7 @@ test('PluggableTtsEngine first-byte streaming: resolves before EOF, keeps Int16 
   assert.ok(streamReq.reqPath.includes('/stream?output_format=pcm_16000'), `Expected /stream endpoint, got ${streamReq.reqPath}`);
 
   // Giả lập TLS chia nhỏ làm lẻ byte (1201B -> 401B -> 400B = 2002B chẵn Int16)
+  let mockEofReached = false;
   streamEngine.callElevenLabsRaw = async (text, lang, fmt, opts) => {
     const p1 = Buffer.alloc(1201, 11);
     const p2 = Buffer.alloc(401, 22);
@@ -1120,21 +1121,20 @@ test('PluggableTtsEngine first-byte streaming: resolves before EOF, keeps Int16 
     opts.onAudioChunk(Buffer.alloc(402, 22));
     await new Promise(r => setTimeout(r, 50));
     opts.onAudioChunk(p3);
+    mockEofReached = true;
     return { buffer: Buffer.concat([p1, p2, p3]), outputFormat: fmt, voiceId: 'mock_stream', streamed: true };
   };
 
   const streamedTail = [];
-  const tStart = Date.now();
   const session = await streamEngine.startStreamingFirstChunk('Di tích Nhà tù Hỏa Lò là nơi lưu giữ ký ức.', 'vi', null, (part) => {
     assert.equal(part.length % 2, 0, 'Every streamed PCM chunk must be even-aligned for 16-bit samples');
     streamedTail.push(part);
   });
-  const firstMs = Date.now() - tStart;
 
   assert.equal(session.provider, 'elevenlabs');
   assert.equal(session.initialPcm.length, 1200);
   assert.equal(session.isComplete, false, 'Should return BEFORE tail slices arrive');
-  assert.ok(firstMs < 110, `First-byte resolution took ${firstMs}ms (expected BEFORE 140ms tail completion)`);
+  assert.equal(mockEofReached, false, 'First-byte session must resolve strictly BEFORE stream EOF');
 
   const fullPcm = await session.donePromise;
   assert.equal(fullPcm.length, 2002);
@@ -1205,4 +1205,36 @@ test('PluggableTtsEngine first-byte streaming: resolves before EOF, keeps Int16 
   assert.equal(elHits, 1, `Expected 1 upstream TTS call for 5 concurrent identical requests, got ${elHits}`);
   assert.equal(coalEngine.stats.coalescedHits, 4);
   for (const r of results) assert.equal(r.length, 1600);
+
+  // Kiểm tra Cách 1: câu hỏi khớp cao trên kho 3.128 vector cục bộ trả lời ngay KHÔNG gọi groqCaller!
+  const composer = require(path.join(kiemthuRoot, 'engine', 'answer_composer'));
+  const { knowledgeBase } = require(path.join(kiemthuRoot, 'engine', 'knowledge_base'));
+  let groqFastCalls = 0;
+  const gtTree = knowledgeBase.findGroundTruthMatch ? knowledgeBase.findGroundTruthMatch('Ý nghĩa lịch sử của cây bàng đối với tù nhân Hỏa Lò?') : null;
+  const fastRes = await composer.compose({
+    question: 'Ý nghĩa lịch sử của cây bàng đối với tù nhân Hỏa Lò?',
+    intent: 'EXHIBIT_INFORMATION',
+    language: 'vi',
+    retrievedData: { groundTruthMatch: gtTree },
+    groqCaller: async () => {
+      groqFastCalls++;
+      return 'Groq should NOT be called for high-confidence semantic local hit';
+    }
+  });
+  assert.equal(groqFastCalls, 0, 'Expected 0 Groq calls when LocalSemanticIndex >= 0.72 matches cleanly');
+  assert.ok(/cây bàng|lá bàng|tù nhân/i.test(fastRes.reply));
+
+  // Câu phân tích/so sánh vẫn phải gọi groqCaller bình thường!
+  let groqComplexCalls = 0;
+  await composer.compose({
+    question: 'So sánh điểm khác nhau giữa cỗ máy chém và phòng giam Cachot ở Nhà tù Hỏa Lò?',
+    intent: 'EXHIBIT_INFORMATION',
+    language: 'vi',
+    retrievedData: {},
+    groqCaller: async () => {
+      groqComplexCalls++;
+      return 'Cỗ máy chém là công cụ hành quyết còn Cachot là phòng biệt giam khắc nghiệt tại Nhà tù Hỏa Lò.';
+    }
+  });
+  assert.ok(groqComplexCalls >= 1, 'Expected complex comparative query to still use Groq RAG');
 });

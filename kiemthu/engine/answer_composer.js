@@ -21,6 +21,49 @@ class IntelligentAnswerComposer {
     this.primaryModel = 'qwen/qwen3.8-27b';
   }
 
+  tryLocalSemanticVectorMatch({ question, intent, retrievedData, language = 'vi', artifactContext = null, minScore = 0.50 }) {
+    const unifiedSemHit = knowledgeBase.findSemanticLocalMatch(question, {
+      language: language === 'en' ? 'en' : 'vi',
+      stationCode: artifactContext?.code || null,
+      minScore
+    });
+    if (!unifiedSemHit || !unifiedSemHit.doc?.answer) return null;
+
+    const semGate = relevanceGate.verifyCandidate(question, unifiedSemHit.doc.answer, {
+      intent,
+      sourceType: 'LOCAL_SEMANTIC_VECTOR',
+      language
+    });
+    if (!semGate.passed && semGate.overrideResponse) {
+      return this.formatResponse({
+        ...semGate.overrideResponse,
+        style: 'HISTORICAL_EXPLANATION',
+        claims: [semGate.reason],
+        requiresHuman: false
+      }, intent, retrievedData);
+    }
+    if (!semGate.passed) return null;
+
+    let semReply = unifiedSemHit.doc.answer.trim();
+    const isHarshPolarDenial = /^(Dạ\s+)?không\s+(đúng|phải|có\s+chuyện)/i.test(semReply);
+    const userAskedPolarCheck = /(có phải|đúng không|phải không|có thật|có bị|có ngược đãi|có tra tấn|bị hành quyết)/i.test(question);
+    if (isHarshPolarDenial && !userAskedPolarCheck) return null;
+
+    if (language === 'vi' && semReply && !/^(Dạ|Chào|Mình|Bạn|Hiện|Theo|Với|Xin|KHẨN)/i.test(semReply)) {
+      semReply = `Dạ, ${semReply}`;
+    }
+    return this.formatResponse({
+      reply: semReply,
+      style: 'DEEP_EXPLANATION',
+      confidence: unifiedSemHit.score >= 0.65 ? 'HIGH' : 'MEDIUM',
+      confidenceScore: Number(Math.min(0.95, unifiedSemHit.score + 0.12).toFixed(2)),
+      sources: [`LOCAL_SEMANTIC_VECTOR_${unifiedSemHit.doc.id} (sim=${unifiedSemHit.score.toFixed(2)})`],
+      claims: [unifiedSemHit.doc.zoneName || unifiedSemHit.doc.topic || 'Truy xuất ngữ nghĩa thống nhất (0 Groq)'],
+      responseType: 'LOCAL_SEMANTIC_VECTOR_HIT',
+      requiresHuman: false
+    }, intent, retrievedData);
+  }
+
   /**
    * Biên soạn câu trả lời thích ứng hoàn chỉnh V6.2
    */
@@ -964,11 +1007,35 @@ class IntelligentAnswerComposer {
     }
 
     // =========================================================================
-    // 3. KIẾN TRÚC RAG-FIRST + UNIFIED SEMANTIC FALLBACK (NGUYÊN LÝ 3 & 4)
+    // 3. KIẾN TRÚC FAST-PATH KHO VECTOR + GROUNDED RAG (CÁCH 1: GIẢM ~1.1s AI!)
     // =========================================================================
-    // 3.0. Chạy UNIVERSAL TOP-K GROUNDED RAG trước cho mọi câu không khớp EXACT 100% khi Groq online!
     const isExactGroundTruth = retrievedData?.groundTruthMatch?.type === 'EXACT';
-    if (!isExactGroundTruth && groqCaller) {
+    const hasHighConfShortFact = Boolean(retrievedData?.groundTruthMatch && retrievedData.groundTruthMatch.score >= 0.88 && qWordCount <= 18);
+    const isComplexAnalyticalQ = qWordCount > 22 ||
+      /\b(so sanh|khac nhau|khac gi|vi sao|tai sao|phan tich|nhan xet|dong thoi|ket hop|tom tat)\b/i.test(normQ) ||
+      subIntent === 'HIGHLIGHTS_REQUEST' ||
+      intent === 'SUMMARY_REQUEST';
+    const canUseLocalFastPath = !isExactGroundTruth &&
+      !isFollowUp &&
+      !isContinuation &&
+      (language === 'vi' || language === 'en') &&
+      !isComplexAnalyticalQ;
+
+    // 3.0-pre. Khi kho 3.128 vector ngữ nghĩa khớp độ tin cậy cao (>= 0.72) -> trả lời ngay trong ~25ms (0 Groq)!
+    if (canUseLocalFastPath) {
+      const fastSemHit = this.tryLocalSemanticVectorMatch({
+        question,
+        intent,
+        retrievedData,
+        language,
+        artifactContext,
+        minScore: 0.72
+      });
+      if (fastSemHit) return fastSemHit;
+    }
+
+    // 3.0. Chạy UNIVERSAL TOP-K GROUNDED RAG cho câu hỏi mở / phức tạp / chưa khớp cao ở cục bộ!
+    if (!isExactGroundTruth && !(canUseLocalFastPath && hasHighConfShortFact) && groqCaller) {
       const preRagGate = relevanceGate.verifyCandidate(question, '', { intent, sourceType: 'PRE_LLM', language });
       if (!preRagGate.passed && preRagGate.overrideResponse) {
         return this.formatResponse({
@@ -994,51 +1061,17 @@ class IntelligentAnswerComposer {
       if (ragAnswer) return ragAnswer;
     }
 
-    // 3.05. NGUYÊN LÝ 4 (UNIFIED SEMANTIC VECTOR FIRST KHI GROQ 429 / COOLDOWN / OFFLINE):
-    // Khi không phải EXACT match và Groq bận/offline -> ưu tiên tra kho 3.128 vector ngữ nghĩa (dataset_hoa_lo_vi + custom/ + facts100 + GT500)
-    // TRƯỚC khi rơi về các đoạn văn mẫu tổng quan 1 dòng ở Bước 3.1 / 4.0 / 5.5!
-    const hasHighConfShortFact = Boolean(retrievedData?.groundTruthMatch && retrievedData.groundTruthMatch.score >= 0.95 && qWordCount <= 18);
+    // 3.05. NGUYÊN LÝ 4 (UNIFIED SEMANTIC VECTOR FALLBACK KHI GROQ 429 / COOLDOWN / OFFLINE):
     if (!isExactGroundTruth) {
-      const unifiedSemHit = knowledgeBase.findSemanticLocalMatch(question, {
-        language: language === 'en' ? 'en' : 'vi',
-        stationCode: artifactContext?.code || null,
+      const fallbackSemHit = this.tryLocalSemanticVectorMatch({
+        question,
+        intent,
+        retrievedData,
+        language,
+        artifactContext,
         minScore: hasHighConfShortFact ? 0.78 : (qWordCount >= 14 ? 0.41 : 0.50)
       });
-      if (unifiedSemHit && unifiedSemHit.doc?.answer) {
-        const semGate = relevanceGate.verifyCandidate(question, unifiedSemHit.doc.answer, {
-          intent,
-          sourceType: 'LOCAL_SEMANTIC_VECTOR',
-          language
-        });
-        if (!semGate.passed && semGate.overrideResponse) {
-          return this.formatResponse({
-            ...semGate.overrideResponse,
-            style: 'HISTORICAL_EXPLANATION',
-            claims: [semGate.reason],
-            requiresHuman: false
-          }, intent, retrievedData);
-        }
-        if (semGate.passed) {
-          let semReply = unifiedSemHit.doc.answer.trim();
-          const isHarshPolarDenial = /^(Dạ\s+)?không\s+(đúng|phải|có\s+chuyện)/i.test(semReply);
-          const userAskedPolarCheck = /(có phải|đúng không|phải không|có thật|có bị|có ngược đãi|có tra tấn|bị hành quyết)/i.test(question);
-          if (!(isHarshPolarDenial && !userAskedPolarCheck)) {
-            if (language === 'vi' && semReply && !/^(Dạ|Chào|Mình|Bạn|Hiện|Theo|Với|Xin|KHẨN)/i.test(semReply)) {
-              semReply = `Dạ, ${semReply}`;
-            }
-            return this.formatResponse({
-              reply: semReply,
-              style: 'DEEP_EXPLANATION',
-              confidence: unifiedSemHit.score >= 0.65 ? 'HIGH' : 'MEDIUM',
-              confidenceScore: Number(Math.min(0.95, unifiedSemHit.score + 0.12).toFixed(2)),
-              sources: [`LOCAL_SEMANTIC_VECTOR_${unifiedSemHit.doc.id} (sim=${unifiedSemHit.score.toFixed(2)})`],
-              claims: [unifiedSemHit.doc.zoneName || unifiedSemHit.doc.topic || 'Truy xuất ngữ nghĩa thống nhất (0 Groq)'],
-              responseType: 'LOCAL_SEMANTIC_VECTOR_HIT',
-              requiresHuman: false
-            }, intent, retrievedData);
-          }
-        }
-      }
+      if (fallbackSemHit) return fallbackSemHit;
     }
 
     if (retrievedData?.groundTruthMatch) {
