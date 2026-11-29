@@ -329,6 +329,7 @@ function initVoiceForm() {
   }
 
   document.getElementById('btnSendVoiceQuestion').onclick = async () => {
+    if (window.ProgressiveWavPlayer) window.ProgressiveWavPlayer.unlock();
     const code = document.getElementById('voiceCodeSelect').value;
     const question = document.getElementById('voiceQuestionInput').value.trim();
     const lockedLang = langSelect ? langSelect.value : 'vi';
@@ -532,6 +533,7 @@ function initVoiceForm() {
 
   if (btnMic) {
     btnMic.onpointerdown = async (e) => {
+      if (window.ProgressiveWavPlayer) window.ProgressiveWavPlayer.unlock();
       pointerDownTime = Date.now();
       if (!isRecording) {
         await startRecording();
@@ -643,8 +645,16 @@ let currentReplyId = null;
 let singleAudioEnded = false;
 let isReloadingSingleAudio = false;
 let chunkStatusTimer = null;
+let lastHandledVoiceKey = '';
 
 function handleVoiceResponse(data) {
+  // Chống gọi trùng 2 lần (SSE VOICE_RESPONSE + fetch JSON cùng 1 câu trả lời) gây ngắt/nạp lại luồng audio!
+  const replyKey = `${data?.audio_wav_url || ''}|${data?.timestamp || ''}`;
+  if (replyKey !== '|' && replyKey === lastHandledVoiceKey) {
+    return;
+  }
+  lastHandledVoiceKey = replyKey;
+
   if (latencyTimerInterval) {
     clearInterval(latencyTimerInterval);
     latencyTimerInterval = null;
@@ -700,18 +710,37 @@ function handleVoiceResponse(data) {
 
   renderChunkProgressUI(currentVoiceChunks);
 
-  // Phát ĐÚNG 1 LẦN duy nhất trên 1 URL /audio-stream/reply_xxx.wav liền mạch từ đầu tới cuối!
+  // Phát ngay lập tức từ byte PCM đầu tiên qua Web Audio API (KHÔNG đợi Phần 2..N xong mới phát!), vẫn fallback <audio> nếu bị chặn autoplay
   if (currentSingleAudioUrl) {
-    isReloadingSingleAudio = true;
-    voiceAudioPlayer.src = currentSingleAudioUrl;
-    voiceAudioPlayer.play().catch(e => console.log('Autoplay block:', e)).finally(() => {
-      setTimeout(() => { isReloadingSingleAudio = false; }, 150);
-    });
-    voiceAudioPlayer.onended = () => {
+    const onStreamDone = () => {
       singleAudioEnded = true;
       currentVoiceChunks.forEach(c => { c.status = 'ready'; });
       renderChunkProgressUI(currentVoiceChunks);
+      // Nạp sẵn URL bản hoàn chỉnh vào <audio> để thanh điều khiển hiện đúng tổng thời lượng & tua được (chỉ nạp, không tự phát đè)
+      try {
+        isReloadingSingleAudio = true;
+        const sep = currentSingleAudioUrl.includes('?') ? '&' : '?';
+        voiceAudioPlayer.src = `${currentSingleAudioUrl}${sep}r=${Date.now()}`;
+        setTimeout(() => { isReloadingSingleAudio = false; }, 150);
+      } catch {}
     };
+
+    if (window.ProgressiveWavPlayer) {
+      voiceAudioPlayer.pause();
+      voiceAudioPlayer.removeAttribute('src');
+      voiceAudioPlayer.load();
+      window.ProgressiveWavPlayer.playStream(currentSingleAudioUrl, {
+        audioElement: voiceAudioPlayer,
+        onEnded: onStreamDone
+      });
+    } else {
+      isReloadingSingleAudio = true;
+      voiceAudioPlayer.src = currentSingleAudioUrl;
+      voiceAudioPlayer.play().catch(e => console.log('Autoplay block:', e)).finally(() => {
+        setTimeout(() => { isReloadingSingleAudio = false; }, 150);
+      });
+      voiceAudioPlayer.onended = onStreamDone;
+    }
   }
 
   // Fallback cập nhật badge trạng thái ghép file nếu SSE chưa đẩy kịp
@@ -748,6 +777,7 @@ function handleVoiceResponse(data) {
 
 function replayAllChunksFromStart() {
   if (!currentSingleAudioUrl) return;
+  if (window.ProgressiveWavPlayer) window.ProgressiveWavPlayer.stop();
   singleAudioEnded = false;
   isReloadingSingleAudio = true;
   // Nạp lại với ?r=timestamp để trình duyệt đọc bản file .WAV đã gộp hoàn chỉnh (có tổng thời lượng & thanh tua chuẩn xác!)
@@ -806,6 +836,9 @@ function renderChunkProgressUI(chunks) {
 
 // Khi đã nghe hết luồng trực tiếp mà người dùng bấm nút Play ▶ ngay trên thanh <audio> -> tải bản file .WAV đã gộp hoàn chỉnh để nghe lại từ đầu!
 voiceAudioPlayer.addEventListener('play', () => {
+  if (!isReloadingSingleAudio && window.ProgressiveWavPlayer) {
+    window.ProgressiveWavPlayer.stop();
+  }
   if (!isReloadingSingleAudio && singleAudioEnded && currentSingleAudioUrl) {
     replayAllChunksFromStart();
   }

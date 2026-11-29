@@ -428,6 +428,7 @@
 
   </div>
 
+  <script src="progressive_wav_player.js"></script>
   <script>
     const baseUrl = (window.location.protocol === 'http:' || window.location.protocol === 'https:')
       ? window.location.origin
@@ -517,6 +518,7 @@
     }
 
     async function sendVoiceQuery() {
+      if (window.ProgressiveWavPlayer) window.ProgressiveWavPlayer.unlock();
       const code = document.getElementById('voiceCodeSelect').value;
       const question = document.getElementById('voiceQuestion').value.trim();
       const lockedLang = document.getElementById('languageLockSelect')?.value || 'vi';
@@ -572,22 +574,42 @@
       document.getElementById('voiceSourceBadge').innerText = `🧠 ${data.ai_source || 'KiemThu AI'} [${data.input_mode || 'JSON'}]`;
       document.getElementById('voiceResultText').innerText = qText + data.reply_text;
 
-      // Phát 1 FILE .WAV DUY NHẤT LIỀN MẠCH (Chunk 1 phát ngay, Chunk 2 nối trực tiếp cùng luồng PCM, 0ms ngắt quãng!)
+      // Phát ngay từ byte PCM đầu tiên qua Web Audio API (KHÔNG đợi Phần 2..N!)
       const a = document.getElementById('voiceResultAudio');
       const streamUrl = data.audio_wav_url;
       let streamEnded = false;
       let isReloading = false;
 
       if (streamUrl) {
-        isReloading = true;
-        a.src = streamUrl;
-        a.play().catch(e => console.log('Autoplay voice:', e)).finally(() => {
-          setTimeout(() => { isReloading = false; }, 150);
-        });
-        a.onended = () => {
+        const markDone = () => {
           streamEnded = true;
+          try {
+            isReloading = true;
+            const sep = streamUrl.includes('?') ? '&' : '?';
+            a.src = `${streamUrl}${sep}r=${Date.now()}`;
+            setTimeout(() => { isReloading = false; }, 150);
+          } catch {}
         };
+        if (window.ProgressiveWavPlayer) {
+          a.pause();
+          a.removeAttribute('src');
+          a.load();
+          window.ProgressiveWavPlayer.playStream(streamUrl, {
+            audioElement: a,
+            onEnded: markDone
+          });
+        } else {
+          isReloading = true;
+          a.src = streamUrl;
+          a.play().catch(e => console.log('Autoplay voice:', e)).finally(() => {
+            setTimeout(() => { isReloading = false; }, 150);
+          });
+          a.onended = markDone;
+        }
         a.onplay = () => {
+          if (!isReloading && window.ProgressiveWavPlayer) {
+            window.ProgressiveWavPlayer.stop();
+          }
           if (!isReloading && streamEnded) {
             streamEnded = false;
             isReloading = true;

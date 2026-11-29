@@ -1162,4 +1162,24 @@ test('PluggableTtsEngine first-byte streaming: resolves before EOF, keeps Int16 
   const fbSession = await fallbackEngine.startStreamingFirstChunk('Xin chào quý khách.', 'vi');
   assert.equal(fbSession.provider, 'google_tts_fallback');
   assert.equal(fbSession.initialPcm.length, 1600);
+
+  // Kiểm tra parser header WAV của ProgressiveWavPlayer cho stream 0x7FFFFFF0 và header có chunk phụ
+  const { parseWavHeader } = require('../public/progressive_wav_player');
+  const wavHdr = Buffer.alloc(44);
+  wavHdr.write('RIFF', 0);
+  wavHdr.writeUInt32LE(0x7FFFFFF8, 4);
+  wavHdr.write('WAVE', 8);
+  wavHdr.write('fmt ', 12);
+  wavHdr.writeUInt32LE(16, 16);
+  wavHdr.writeUInt16LE(1, 20);
+  wavHdr.writeUInt16LE(1, 22);
+  wavHdr.writeUInt32LE(16000, 24);
+  wavHdr.writeUInt32LE(32000, 28);
+  wavHdr.writeUInt16LE(2, 32);
+  wavHdr.writeUInt16LE(16, 34);
+  wavHdr.write('data', 36);
+  wavHdr.writeUInt32LE(0x7FFFFFF0, 40);
+  assert.equal(parseWavHeader(new Uint8Array(wavHdr.subarray(0, 20))), null);
+  const parsedHdr = parseWavHeader(new Uint8Array(wavHdr));
+  assert.deepEqual(parsedHdr, { channels: 1, sampleRate: 16000, bitsPerSample: 16, dataOffset: 44 });
 });

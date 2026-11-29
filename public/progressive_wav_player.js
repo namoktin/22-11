@@ -1,0 +1,288 @@
+/**
+ * ProgressiveWavPlayer - Phát luồng WAV 16kHz/PCM trực tiếp qua Web Audio API
+ * ngay khi byte PCM đầu tiên của Phần 1 về tới trình duyệt (KHÔNG phải chờ Phần 2..N hay EOF).
+ */
+(function (globalScope) {
+  let sharedAudioCtx = null;
+  let activeRunId = 0;
+  let activeAbortController = null;
+  let activeSources = new Set();
+  let autoUnlockBound = false;
+
+  function ensureAudioContext() {
+    const AudioCtx = globalScope.AudioContext || globalScope.webkitAudioContext;
+    if (!AudioCtx) return null;
+    if (!sharedAudioCtx || sharedAudioCtx.state === 'closed') {
+      sharedAudioCtx = new AudioCtx();
+    }
+    return sharedAudioCtx;
+  }
+
+  async function unlock() {
+    try {
+      const ctx = ensureAudioContext();
+      if (!ctx) return null;
+      if (ctx.state === 'suspended') {
+        await ctx.resume();
+      }
+      return ctx;
+    } catch {
+      return null;
+    }
+  }
+
+  function bindAutoUnlock() {
+    if (autoUnlockBound || typeof document === 'undefined') return;
+    autoUnlockBound = true;
+    const onGesture = () => { unlock(); };
+    document.addEventListener('pointerdown', onGesture, { passive: true });
+    document.addEventListener('keydown', onGesture, { passive: true });
+  }
+  bindAutoUnlock();
+
+  function stop() {
+    activeRunId++;
+    if (activeAbortController) {
+      try { activeAbortController.abort(); } catch {}
+      activeAbortController = null;
+    }
+    for (const src of activeSources) {
+      try { src.onended = null; src.stop(0); } catch {}
+      try { src.disconnect(); } catch {}
+    }
+    activeSources.clear();
+  }
+
+  function toSameOriginUrl(rawUrl) {
+    try {
+      const parsed = new URL(rawUrl, globalScope.location.href);
+      if (parsed.origin === globalScope.location.origin) {
+        return parsed.pathname + parsed.search;
+      }
+    } catch {}
+    return rawUrl;
+  }
+
+  /**
+   * Quét header RIFF/WAVE để lấy sampleRate, channels, bitsPerSample và vị trí bắt đầu chunk 'data'.
+   * Trả về null nếu chưa nhận đủ byte header.
+   */
+  function parseWavHeader(buf) {
+    if (!buf || buf.length < 44) return null;
+    const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+    const riff = String.fromCharCode(buf[0], buf[1], buf[2], buf[3]);
+    const wave = String.fromCharCode(buf[8], buf[9], buf[10], buf[11]);
+    if (riff !== 'RIFF' || wave !== 'WAVE') {
+      throw new Error('Invalid RIFF/WAVE header');
+    }
+
+    let channels = 1;
+    let sampleRate = 16000;
+    let bitsPerSample = 16;
+    let offset = 12;
+
+    while (offset + 8 <= buf.length) {
+      const chunkId = String.fromCharCode(buf[offset], buf[offset + 1], buf[offset + 2], buf[offset + 3]);
+      const chunkSize = view.getUint32(offset + 4, true);
+      if (chunkId === 'fmt ') {
+        if (offset + 8 + 16 > buf.length) return null;
+        channels = Math.max(1, view.getUint16(offset + 10, true) || 1);
+        sampleRate = Math.max(8000, view.getUint32(offset + 12, true) || 16000);
+        bitsPerSample = view.getUint16(offset + 22, true) || 16;
+      } else if (chunkId === 'data') {
+        return {
+          channels,
+          sampleRate,
+          bitsPerSample,
+          dataOffset: offset + 8
+        };
+      }
+      offset += 8 + chunkSize + (chunkSize % 2);
+    }
+    return null;
+  }
+
+  function appendUint8(a, b) {
+    if (!a || a.length === 0) return b;
+    if (!b || b.length === 0) return a;
+    const out = new Uint8Array(a.length + b.length);
+    out.set(a, 0);
+    out.set(b, a.length);
+    return out;
+  }
+
+  /**
+   * Phát stream .WAV trực tiếp từ byte đầu tiên; tự fallback sang thẻ <audio> nếu trình duyệt chặn autoplay.
+   */
+  async function playStream(streamUrl, options = {}) {
+    const {
+      audioElement = null,
+      onFirstAudio = null,
+      onEnded = null,
+      onFallback = null
+    } = options;
+
+    stop();
+    if (audioElement) {
+      try { audioElement.pause(); } catch {}
+    }
+
+    const myRunId = activeRunId;
+    const ctx = await unlock();
+    const canStreamWebAudio = Boolean(
+      ctx &&
+      ctx.state === 'running' &&
+      typeof globalScope.fetch === 'function' &&
+      typeof globalScope.ReadableStream !== 'undefined'
+    );
+
+    if (!canStreamWebAudio) {
+      if (typeof onFallback === 'function') onFallback('web_audio_locked');
+      if (audioElement && streamUrl) {
+        audioElement.src = streamUrl;
+        audioElement.play().catch(() => {});
+        if (typeof onEnded === 'function') audioElement.onended = onEnded;
+      }
+      return { mode: 'html_audio_fallback' };
+    }
+
+    const controller = new AbortController();
+    activeAbortController = controller;
+    const fetchUrl = toSameOriginUrl(streamUrl);
+
+    try {
+      const res = await globalScope.fetch(fetchUrl, {
+        cache: 'no-store',
+        signal: controller.signal
+      });
+      if (myRunId !== activeRunId) return { mode: 'aborted' };
+      if (!res.ok || !res.body || typeof res.body.getReader !== 'function') {
+        throw new Error(`HTTP ${res.status}`);
+      }
+
+      const reader = res.body.getReader();
+      let headerInfo = null;
+      let headerAccum = new Uint8Array(0);
+      let pcmPending = new Uint8Array(0);
+      let nextPlayTime = ctx.currentTime + 0.02;
+      let firedFirstAudio = false;
+      let streamDone = false;
+
+      const schedulePcmBlock = (pcmBytes, forceFlush = false) => {
+        if (myRunId !== activeRunId || !headerInfo) return;
+        const blockAlign = Math.max(2, headerInfo.channels * (headerInfo.bitsPerSample / 8));
+        const minBatch = firedFirstAudio ? 2048 : 1024;
+        if (!forceFlush && pcmBytes.length < minBatch) return false;
+
+        const usableBytes = pcmBytes.length - (pcmBytes.length % blockAlign);
+        if (usableBytes <= 0) return false;
+
+        const slice = pcmBytes.subarray(0, usableBytes);
+        const tail = pcmBytes.subarray(usableBytes);
+        pcmPending = tail.length > 0 ? new Uint8Array(tail) : new Uint8Array(0);
+
+        const frameCount = Math.floor(usableBytes / blockAlign);
+        if (frameCount <= 0) return true;
+
+        const audioBuf = ctx.createBuffer(headerInfo.channels, frameCount, headerInfo.sampleRate);
+        const view = new DataView(slice.buffer, slice.byteOffset, slice.byteLength);
+
+        if (headerInfo.bitsPerSample === 16) {
+          for (let ch = 0; ch < headerInfo.channels; ch++) {
+            const chData = audioBuf.getChannelData(ch);
+            for (let f = 0; f < frameCount; f++) {
+              const sampleOff = (f * headerInfo.channels + ch) * 2;
+              chData[f] = view.getInt16(sampleOff, true) / 32768.0;
+            }
+          }
+        }
+
+        const src = ctx.createBufferSource();
+        src.buffer = audioBuf;
+        src.connect(ctx.destination);
+        activeSources.add(src);
+
+        src.onended = () => {
+          activeSources.delete(src);
+          try { src.disconnect(); } catch {}
+          if (myRunId === activeRunId && streamDone && activeSources.size === 0) {
+            if (typeof onEnded === 'function') onEnded();
+          }
+        };
+
+        const safeMinStart = ctx.currentTime + 0.015;
+        if (nextPlayTime < safeMinStart) {
+          nextPlayTime = safeMinStart;
+        }
+        src.start(nextPlayTime);
+        nextPlayTime += audioBuf.duration;
+
+        if (!firedFirstAudio) {
+          firedFirstAudio = true;
+          if (typeof onFirstAudio === 'function') onFirstAudio();
+        }
+        return true;
+      };
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (myRunId !== activeRunId) {
+          try { await reader.cancel(); } catch {}
+          return { mode: 'aborted' };
+        }
+        if (value && value.length > 0) {
+          if (!headerInfo) {
+            headerAccum = appendUint8(headerAccum, value);
+            const parsed = parseWavHeader(headerAccum);
+            if (parsed) {
+              headerInfo = parsed;
+              pcmPending = headerAccum.length > parsed.dataOffset
+                ? new Uint8Array(headerAccum.subarray(parsed.dataOffset))
+                : new Uint8Array(0);
+              headerAccum = new Uint8Array(0);
+              schedulePcmBlock(pcmPending, false);
+            }
+          } else {
+            pcmPending = appendUint8(pcmPending, value);
+            schedulePcmBlock(pcmPending, false);
+          }
+        }
+        if (done) {
+          streamDone = true;
+          if (headerInfo && pcmPending.length > 0) {
+            schedulePcmBlock(pcmPending, true);
+          }
+          if (activeSources.size === 0 && typeof onEnded === 'function' && myRunId === activeRunId) {
+            onEnded();
+          }
+          break;
+        }
+      }
+
+      return { mode: 'web_audio_stream' };
+    } catch (err) {
+      if (err && err.name === 'AbortError') {
+        return { mode: 'aborted' };
+      }
+      if (myRunId !== activeRunId) return { mode: 'aborted' };
+      if (typeof onFallback === 'function') onFallback(err?.message || 'stream_error');
+      if (audioElement && streamUrl) {
+        audioElement.src = streamUrl;
+        audioElement.play().catch(() => {});
+        if (typeof onEnded === 'function') audioElement.onended = onEnded;
+      }
+      return { mode: 'html_audio_fallback' };
+    }
+  }
+
+  const exportedApi = {
+    unlock,
+    stop,
+    playStream,
+    parseWavHeader
+  };
+  globalScope.ProgressiveWavPlayer = exportedApi;
+  if (typeof module !== 'undefined' && module.exports) {
+    module.exports = exportedApi;
+  }
+})(typeof window !== 'undefined' ? window : globalThis);

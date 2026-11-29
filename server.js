@@ -1863,15 +1863,16 @@ const server = http.createServer(async (req, res) => {
       return res.end();
     }
 
-    // Tắt timeout socket cho luồng audio streaming dài để đoạn trả lời dài 30-60s không bao giờ bị ngắt giữa chừng
+    // Tắt timeout socket và thuật toán Nagle (TCP_NODELAY) để từng mảnh PCM Phần 1 đẩy xuống trình duyệt/ESP32 tức thì!
     if (typeof req.setTimeout === 'function') req.setTimeout(0);
     if (typeof res.setTimeout === 'function') res.setTimeout(0);
+    if (res.socket && typeof res.socket.setNoDelay === 'function') res.socket.setNoDelay(true);
 
     res.writeHead(200, {
       'Content-Type': 'audio/wav',
       'Accept-Ranges': 'none',
       'Transfer-Encoding': 'chunked',
-      'Cache-Control': 'no-cache, no-store',
+      'Cache-Control': 'no-cache, no-store, no-transform',
       'X-Accel-Buffering': 'no'
     });
     if (typeof res.flushHeaders === 'function') res.flushHeaders();
