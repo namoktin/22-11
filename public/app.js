@@ -182,6 +182,17 @@ function connectSSE() {
     } catch (err) {}
   });
 
+  eventSource.addEventListener('BEACON_REARMED', (e) => {
+    try {
+      const data = JSON.parse(e.data);
+      const badge = document.getElementById('latencyEval');
+      if (badge && (!data.device_id || data.device_id === browserDeviceId)) {
+        const label = data.all_beacons ? 'tất cả beacon' : `beacon ${(data.rearmed_beacons || []).join(', ')}`;
+        badge.innerText = `🔓 Đã mở lại ${label} — đi ngang lại sẽ tự phát`;
+      }
+    } catch (err) {}
+  });
+
   eventSource.addEventListener('BEACONS_UPDATED', (e) => {
     try {
       const data = JSON.parse(e.data);

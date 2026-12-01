@@ -393,3 +393,61 @@ test('Integration 8: Shared Wi-Fi NAT rate-limit isolates per-device & 10 concur
     ttsEngine.clearCache();
   }
 });
+
+test('Integration 9: Asking AI to replay opens beacon lock for that device so next BLE pass triggers again', async () => {
+  const devId = 'ESP32_REPLAY_INT_' + Date.now();
+  const s1 = await request('POST', '/api/ble-scan', {
+    headers: { 'Content-Type': 'application/json', 'X-Device-Id': devId },
+    body: JSON.stringify({ device_id: devId, beacon_mac: 'AA:BB:CC:DD:EE:01', rssi: -60 })
+  });
+  assert.equal(s1.status, 200);
+  assert.equal(s1.json.action, 'PLAY_AUDIO');
+  assert.equal(s1.json.code, '001');
+
+  // Quét lại ngay -> phải bị chặn bởi cooldown
+  const s2 = await request('POST', '/api/ble-scan', {
+    headers: { 'Content-Type': 'application/json', 'X-Device-Id': devId },
+    body: JSON.stringify({ device_id: devId, beacon_mac: 'AA:BB:CC:DD:EE:01', rssi: -60 })
+  });
+  assert.equal(s2.status, 200);
+  assert.equal(s2.json.status, 'cooldown');
+  assert.equal(s2.json.action, 'SKIP_COOLDOWN');
+
+  // Nói với AI muốn nghe lại Trống Đồng -> AI mở khóa lại beacon 001 cho đúng thiết bị này
+  const askReplay = await request('POST', '/api/hub/ask', {
+    headers: { 'Content-Type': 'application/json', 'X-Device-Id': devId },
+    body: JSON.stringify({
+      device_id: devId,
+      code: '002',
+      language: 'vi',
+      voice_text: 'Tôi muốn nghe lại Trống Đồng, mở lại beacon cho thiết bị này giúp tôi'
+    })
+  });
+  assert.equal(askReplay.status, 200);
+  assert.equal(askReplay.json.beacon_rearmed, true);
+  assert.ok(Array.isArray(askReplay.json.rearmed_beacons) && askReplay.json.rearmed_beacons.includes('001'));
+  assert.ok(/mở lại|beacon|Trống Đồng/i.test(askReplay.json.reply_text));
+
+  // Thiết bị đi lại gần beacon 001 -> phát lại thuyết minh ngay!
+  const s3 = await request('POST', '/api/ble-scan', {
+    headers: { 'Content-Type': 'application/json', 'X-Device-Id': devId },
+    body: JSON.stringify({ device_id: devId, beacon_mac: 'AA:BB:CC:DD:EE:01', rssi: -60 })
+  });
+  assert.equal(s3.status, 200);
+  assert.equal(s3.json.action, 'PLAY_AUDIO');
+  assert.equal(s3.json.code, '001');
+
+  // Heartbeat báo về cho ESP32 cờ rearm_beacons = true (chỉ nhận 1 lần)
+  const hb1 = await request('POST', '/api/devices/heartbeat', {
+    headers: { 'Content-Type': 'application/json', 'X-Device-Id': devId },
+    body: JSON.stringify({ device_id: devId })
+  });
+  assert.equal(hb1.status, 200);
+  assert.equal(hb1.json.rearm_beacons, true);
+  const hb2 = await request('POST', '/api/devices/heartbeat', {
+    headers: { 'Content-Type': 'application/json', 'X-Device-Id': devId },
+    body: JSON.stringify({ device_id: devId })
+  });
+  assert.equal(hb2.status, 200);
+  assert.equal(hb2.json.rearm_beacons, false);
+});

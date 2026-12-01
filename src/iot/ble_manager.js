@@ -81,6 +81,9 @@ class BleAndDeviceManager {
         candidateStableCount: 0,
         emaRssiByBeacon: new Map(),     // beaconId -> smoothedRssi
         cooldownByBeacon: new Map(),    // beaconId -> lastTriggeredAtMs
+        rearmedBeaconIds: new Set(),    // beaconId được AI mở khóa lại để phát lại khi khách quay lại
+        rearmedAll: false,
+        pendingHardwareReset: null,
         latestBeaconPayload: null,
         latestVoicePayload: null,
         activeVoiceSeq: 0,              // Sequence number chống đảo thứ tự voice
@@ -90,6 +93,7 @@ class BleAndDeviceManager {
           bleSkippedCooldown: 0,
           bleSkippedHysteresis: 0,
           bleSkippedWeakSignal: 0,
+          bleRearms: 0,
           voiceRequests: 0,
           errors: 0,
           lastError: null
@@ -273,6 +277,7 @@ class BleAndDeviceManager {
     dev.activeZoneEnteredAt = Date.now();
     dev.candidateBeaconId = null;
     dev.candidateStableCount = 0;
+    dev.rearmedBeaconIds.delete(beacon.id);
     dev.cooldownByBeacon.set(beacon.id, Date.now());
     dev.stats.bleTriggers++;
 
@@ -283,6 +288,52 @@ class BleAndDeviceManager {
       positioning,
       device: dev
     };
+  }
+
+  /**
+   * Mở khóa lại 1 hoặc toàn bộ Beacon cho đúng deviceId khi người dùng yêu cầu nghe lại qua AI,
+   * giúp thiết bị tự phát lại thuyết minh khi đi ngang qua khu vực beacon đó lần sau.
+   */
+  rearmBeacons(deviceId, targetBeacons = null) {
+    const dev = this.getOrCreateDevice(deviceId);
+    const hasSpecificTargets = Array.isArray(targetBeacons) && targetBeacons.length > 0;
+    const prevActiveId = dev.activeBeaconId;
+
+    // Xóa khóa vùng hiện tại & mẫu RSSI cũ của vùng trước để không kẹt hysteresis khi đi lại beacon
+    dev.activeBeaconId = null;
+    dev.candidateBeaconId = null;
+    dev.candidateStableCount = 0;
+    if (prevActiveId) dev.emaRssiByBeacon.delete(prevActiveId);
+
+    if (hasSpecificTargets) {
+      const codes = [];
+      for (const b of targetBeacons) {
+        if (!b || !b.id) continue;
+        dev.cooldownByBeacon.delete(b.id);
+        dev.emaRssiByBeacon.delete(b.id);
+        dev.rearmedBeaconIds.add(b.id);
+        if (b.code) codes.push(String(b.code));
+      }
+      dev.pendingHardwareReset = { all: false, codes, at: Date.now() };
+      dev.stats.bleRearms = (dev.stats.bleRearms || 0) + 1;
+      return { deviceId: dev.deviceId, all: false, codes };
+    }
+
+    dev.cooldownByBeacon.clear();
+    dev.emaRssiByBeacon.clear();
+    dev.rearmedBeaconIds.clear();
+    dev.rearmedAll = true;
+    dev.pendingHardwareReset = { all: true, codes: ['ALL'], at: Date.now() };
+    dev.stats.bleRearms = (dev.stats.bleRearms || 0) + 1;
+    return { deviceId: dev.deviceId, all: true, codes: ['ALL'] };
+  }
+
+  consumePendingHardwareReset(deviceId) {
+    const dev = this.devices.get(deviceId);
+    if (!dev || !dev.pendingHardwareReset) return null;
+    const resetInfo = dev.pendingHardwareReset;
+    dev.pendingHardwareReset = null;
+    return resetInfo;
   }
 
   recordHeartbeat(deviceId, telemetry = {}) {

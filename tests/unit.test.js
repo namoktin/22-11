@@ -1238,3 +1238,52 @@ test('PluggableTtsEngine first-byte streaming: resolves before EOF, keeps Int16 
   });
   assert.ok(groqComplexCalls >= 1, 'Expected complex comparative query to still use Groq RAG');
 });
+
+test('Beacon Replay Re-arm: detectBeaconReplayRequest & BleAndDeviceManager.rearmBeacons isolate per device', () => {
+  const { detectBeaconReplayRequest, beaconsStore } = require('../server');
+  const beacons = beaconsStore.readSync();
+  const b1 = beacons.find(b => b.code === '001');
+  const b2 = beacons.find(b => b.code === '002');
+
+  // True positives (cụ thể & toàn bộ + đa ngôn ngữ)
+  const specHit = detectBeaconReplayRequest('Tôi muốn nghe lại Trống Đồng, hãy mở lại beacon đi', beacons);
+  assert.ok(specHit && specHit.all === false && specHit.targetBeacons.some(b => b.code === '001'));
+
+  const codeHit = detectBeaconReplayRequest('Mở lại beacon mã 003 cho tôi nhé', beacons);
+  assert.ok(codeHit && codeHit.all === false && codeHit.targetBeacons.some(b => b.code === '003'));
+
+  const allHit = detectBeaconReplayRequest('Tôi muốn nghe lại khi đi ngang qua lần nữa', beacons);
+  assert.ok(allHit && allHit.all === true);
+
+  assert.ok(detectBeaconReplayRequest('Can you reopen the beacon so I can listen again?', beacons));
+  assert.ok(detectBeaconReplayRequest('もう一度聞きたいです', beacons));
+
+  // False positive guards
+  assert.equal(detectBeaconReplayRequest('Giờ mở cửa Nhà tù Hỏa Lò là mấy giờ?', beacons), null);
+  assert.equal(detectBeaconReplayRequest('Kể tiếp đi', beacons), null);
+  assert.equal(detectBeaconReplayRequest('Nghe nói bảo tàng có cây bàng đúng không?', beacons), null);
+
+  // Per-device BleAndDeviceManager rearm isolation
+  const mgr = new BleAndDeviceManager({ cooldownGraceSeconds: 0 });
+  const r1 = mgr.evaluateBleScan({ deviceId: 'DEV_R1', beacon: b1, rawRssi: -55 });
+  assert.equal(r1.action, 'TRIGGER');
+  const r2 = mgr.evaluateBleScan({ deviceId: 'DEV_R1', beacon: b1, rawRssi: -55 });
+  assert.equal(r2.action, 'SKIP_COOLDOWN');
+  assert.equal(mgr.evaluateBleScan({ deviceId: 'DEV_R2', beacon: b1, rawRssi: -55 }).action, 'TRIGGER');
+  assert.equal(mgr.evaluateBleScan({ deviceId: 'DEV_R2', beacon: b1, rawRssi: -55 }).action, 'SKIP_COOLDOWN');
+
+  // Mở lại chỉ b1 cho DEV_R1 -> DEV_R1 quét lại b1 được phát ngay, còn DEV_R2 vẫn đang cooldown
+  const rearm = mgr.rearmBeacons('DEV_R1', [b1]);
+  assert.equal(rearm.all, false);
+  assert.deepEqual(rearm.codes, ['001']);
+  assert.equal(mgr.evaluateBleScan({ deviceId: 'DEV_R1', beacon: b1, rawRssi: -55 }).action, 'TRIGGER');
+  assert.equal(mgr.evaluateBleScan({ deviceId: 'DEV_R2', beacon: b1, rawRssi: -55 }).action, 'SKIP_COOLDOWN');
+
+  // Mở lại tất cả cho DEV_R1 -> b2 cũng sạch cooldown
+  mgr.evaluateBleScan({ deviceId: 'DEV_R1', beacon: b2, rawRssi: -45 });
+  const rearmAll = mgr.rearmBeacons('DEV_R1', null);
+  assert.equal(rearmAll.all, true);
+  assert.equal(mgr.evaluateBleScan({ deviceId: 'DEV_R1', beacon: b2, rawRssi: -55 }).action, 'TRIGGER');
+  assert.ok(mgr.consumePendingHardwareReset('DEV_R1')?.all === true);
+  assert.equal(mgr.consumePendingHardwareReset('DEV_R1'), null);
+});
