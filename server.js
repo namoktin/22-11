@@ -35,6 +35,9 @@ const {
   safeErrorResponse
 } = require('./src/security/security_middleware');
 const { BleAndDeviceManager } = require('./src/iot/ble_manager');
+const { validateHeartbeat } = require('./src/iot/hub_status');
+const { wantsNarrationReplay } = require('./src/iot/narration_commands');
+const { ContentCatalog } = require('./src/content/content_manifest');
 const { getGlossaryPromptHint, postPolishForeignTerms, extractForeignExhibitAnchors } = require('./kiemthu/engine/heritage_glossary');
 const { getNativeRegisterInstruction } = require('./kiemthu/engine/multilingual_docent');
 const { PluggableTtsEngine, sanitizeTextForSpeech, splitIntoAudioChunks } = require('./src/tts/tts_engine');
@@ -135,7 +138,7 @@ const NATURAL_BREATH_PCM = Buffer.alloc(16000 * 2 * 0.12); // 3840 bytes (120ms 
 const PORT = process.env.PORT || 5000;
 const IS_RENDER = Boolean(process.env.RENDER || process.env.KIEMTHU_IN_PROCESS === 'true');
 const KIEMTHU_API_URL = process.env.KIEMTHU_API_URL || 'http://127.0.0.1:4001/api/chat/ask';
-const DATA_FILE = path.join(__dirname, 'data', 'beacons.json');
+const DATA_FILE = process.env.BEACONS_DATA_FILE || path.join(__dirname, 'data', 'beacons.json');
 const AUDIO_DIR = path.join(__dirname, 'audio');
 const PUBLIC_DIR = path.join(__dirname, 'public');
 
@@ -405,6 +408,8 @@ const bleManager = new BleAndDeviceManager({
   calibrationPath: path.join(__dirname, 'data', 'ble_calibration.json')
 });
 const beaconsStore = new SafeJsonStore(DATA_FILE, { defaultData: [] });
+const contentCatalog = new ContentCatalog({ audioDir: AUDIO_DIR,
+  versionsPath: process.env.CONTENT_VERSIONS_FILE || path.join(__dirname, 'data', 'content_versions.json') });
 
 function loadBeacons() {
   return beaconsStore.readSync();
@@ -417,7 +422,7 @@ function saveBeacons(beacons) {
     return true;
   } catch (err) {
     logEvent('ERROR', 'BeaconsStore', 'Failed saving beacons.json', { error: err.message });
-    return false;
+    throw err;
   }
 }
 
@@ -1142,104 +1147,6 @@ function findMatchingBeaconExhibit(question) {
   return null;
 }
 
-/**
- * Nhận diện yêu cầu mở lại beacon để thiết bị tự phát lại thuyết minh khi người dùng đi ngang qua lần sau (6 ngôn ngữ)
- */
-function detectBeaconReplayRequest(question, beacons = []) {
-  const raw = String(question || '').trim();
-  if (!raw) return null;
-  const norm = ' ' + normalizeVnText(raw) + ' ';
-
-  const musicOrPhoneExclude = /\b(bai hat|nhac|ban nhac|dien thoai|cuoc goi|tin nhan|song|music|phone call|mo cua|gio mo cua|dong cua|opening hours)\b/.test(norm);
-  if (musicOrPhoneExclude && !/\bbeacon\b/.test(norm)) return null;
-
-  const hasExhibitOrBeaconRef = /\b(beacon|tram|thiet bi|cam bien|ma \d{3}|00[1-4]|trong dong|cay bang|dat hong|dai hong chung|bao kiem|o day|khu vuc nay|cho nay)\b/.test(norm);
-  const isViReplay =
-    /\b(mo lai|mo khoa|bat lai|reset|kich hoat lai|khoi phuc)\b.*\b(beacon|tram|thiet bi|cam bien|thuyet minh|phat lai|nghe lai|nghe|phat|ma \d{3}|00[1-4]|tat ca|toan bo|o |tai )/.test(norm) ||
-    /\b(mo|bat)\b\s+(?:lai\s+)?(?:cho\s+(?:toi|minh|em|ban|khach)\s+)?(?:duoc\s+)?\b(nghe|phat|thuyet minh|beacon|am thanh)\b/.test(norm) ||
-    /\b(nghe lai|phat lai|thuyet minh lai)\b/.test(norm) ||
-    /\b(di lai|quay lai|den gan).*\b(phat lai|nghe lai)\b/.test(norm) ||
-    (/\b(mo|bat)\b\s+(?:lai\s+)?(?:cho\s+(?:toi|minh|em|ban|khach)\s+)?(?:o|tai|khu|khu vuc|cho|tram|beacon|ma \d{3}|trong dong|cay bang|dat hong|dai hong chung|bao kiem)/.test(norm) && hasExhibitOrBeaconRef) ||
-    (/\b(cho nghe|bat cho)\b/.test(norm) && hasExhibitOrBeaconRef);
-  const isEnReplay =
-    (/\b(re-?open|open|turn on|re-?arm|reset|unlock|re-?enable|activate)\b.*\b(beacon|listen|hear|audio|narration|guide|00[1-4]|drum|banyan|bell|sword)\b/i.test(raw) && !/\bopen(?:ing)?\s+hours?\b/i.test(raw)) ||
-    /\b(listen|hear|play|replay)\b.*\bagain\b/i.test(raw) ||
-    /\breplay\s+(the\s+)?(beacon|audio|guide|narration|exhibit|artifact)/i.test(raw);
-  const isFrReplay = /(r[ée]ouvrir|r[ée]activer|r[ée]initialiser).*beacon|[ée]couter\s+[àa]\s+nouveau|r[ée][ée]couter|rejouer\s+(l['’]audio|le\s+guide|le\s+beacon)/i.test(raw);
-  const isJaReplay = /(もう一度|もう一回|再度).*(聞|聴|再生)|ビーコン.*(再|開|リセット)/.test(raw);
-  const isKoReplay = /(다시\s*(듣|재생|열)|비콘\s*(다시|재|초기화))/.test(raw);
-  const isZhReplay = /(再听一遍|再聽一遍|重新播放|再播放一次|重新打开.*信标|重置信标)/.test(raw);
-
-  if (!isViReplay && !isEnReplay && !isFrReplay && !isJaReplay && !isKoReplay && !isZhReplay) {
-    return null;
-  }
-
-  const wantsAll = /\b(tat ca|toan bo|het|moi beacon|all beacons|every beacon|all|tous)\b/.test(norm) || /(すべて|모두|全部)/.test(raw);
-  if (wantsAll) {
-    return { targetBeacons: null, all: true };
-  }
-
-  const matchedBeacons = [];
-  for (const b of (beacons || [])) {
-    const code = String(b.code || '').trim();
-    const normArt = normalizeVnText(b.artifact_name || b.name || '');
-    const hints = [];
-    if (code) hints.push(`ma ${code}`, `so ${code}`, `beacon ${code}`, code);
-    if (b.id) hints.push(normalizeVnText(b.id));
-    if (normArt.length >= 4) hints.push(normArt);
-    if (code === '001' || normArt.includes('trong dong')) hints.push('trong dong', 'dong son', 'bronze drum', 'tambour', 'ドンソン', '동선', '铜鼓');
-    if (code === '002' || normArt.includes('cay bang')) hints.push('cay bang', 'banyan', 'banian', 'モモタマナ', '반얀', '榄仁');
-    if (code === '003' || normArt.includes('dat hong')) hints.push('dat hong', 'dai hong chung', 'chuong', 'bronze bell', 'bell', 'cloche', '大洪钟', '대홍종');
-    if (code === '004' || normArt.includes('bao kiem')) hints.push('bao kiem', 'kiem', 'royal sword', 'sword', 'épée', '宝剑', '보검');
-
-    const hit = hints.some(h => h && (norm.includes(' ' + h + ' ') || raw.toLowerCase().includes(h)));
-    if (hit && !matchedBeacons.some(x => x.id === b.id)) {
-      matchedBeacons.push(b);
-    }
-  }
-
-  return matchedBeacons.length > 0
-    ? { targetBeacons: matchedBeacons, all: false }
-    : { targetBeacons: null, all: true };
-}
-
-function buildBeaconReplayReply(rearmInfo, targetBeacons, lang = 'vi', allBeacons = []) {
-  const code = normalizeLangCode(lang) || 'vi';
-  const isSpecific = !rearmInfo.all && Array.isArray(targetBeacons) && targetBeacons.length > 0;
-  const namesWithLocVi = isSpecific
-    ? targetBeacons.map(b => b.location ? `${b.artifact_name} (Mã ${b.code}, tại ${b.location})` : `${b.artifact_name} (Mã ${b.code})`).join(', ')
-    : '';
-  const walkBackLocVi = isSpecific
-    ? targetBeacons.map(b => b.location || b.artifact_name).join(', ')
-    : '';
-  const allListSummary = (allBeacons || [])
-    .map(b => `${b.artifact_name} (${b.location ? `${b.location} - ` : ''}Mã ${b.code})`)
-    .join('; ');
-  const codesList = isSpecific ? targetBeacons.map(b => `MÃ ${b.code}`).join(', ') : '';
-
-  const messages = {
-    vi: isSpecific
-      ? `Dạ vâng, mình đã mở lại beacon cho ${namesWithLocVi} trên thiết bị của bạn rồi ạ. Để nghe lại, bạn vui lòng đi lại đúng điểm ${walkBackLocVi} để thiết bị bắt được sóng beacon và tự động phát lại thuyết minh nhé.`
-      : `Dạ vâng, mình đã mở lại toàn bộ các điểm beacon trên thiết bị của bạn rồi ạ. Để nghe lại, bạn hãy đi quay lại đúng vị trí hiện vật muốn nghe (${allListSummary || 'các điểm trưng bày'}) để thiết bị bắt lại sóng beacon và tự động phát thuyết minh nhé.`,
-    en: isSpecific
-      ? `Certainly. I have reopened the beacon for ${namesWithLocVi} on your device. Please walk back to ${walkBackLocVi} so your device picks up the beacon signal and plays the audio guide again automatically.`
-      : `Certainly. I have reopened all exhibit beacons on your device. Simply walk back to any exhibit spot (${allListSummary || 'the exhibition zones'}) so your device catches the beacon signal and replays the narration automatically.`,
-    fr: isSpecific
-      ? `Bien sûr, j'ai réouvert la balise beacon pour ${namesWithLocVi} sur votre appareil. Veuillez retourner à ${walkBackLocVi} pour que votre appareil capte le signal beacon et relance automatiquement l'audioguide.`
-      : `Bien sûr, j'ai réactivé toutes les balises beacon sur votre appareil. Retournez simplement près de la zone souhaitée pour que votre appareil capte le signal beacon et relance la narration.`,
-    ja: isSpecific
-      ? `かしこまりました。お客様の端末で${targetBeacons.map(b => `${b.artifact_name}（番号${b.code}・${b.location || '展示エリア'}）`).join('、')}のビーコンを再有効化しました。もう一度お聞きになるには、その展示場所までお戻りください。端末がビーコンを受信すると自動で解説が再生されます。`
-      : `かしこまりました。お客様の端末ですべての展示ビーコンを再有効化しました。聞き直したい展示物の場所へお戻りいただくと、端末がビーコンを受信して自動的に音声解説を再生します。`,
-    ko: isSpecific
-      ? `네, 사용 중인 기기에서 ${targetBeacons.map(b => `${b.artifact_name} (코드 ${b.code}, ${b.location || '전시 구역'})`).join(', ')} 비콘을 다시 활성화했습니다. 다시 들으시려면 해당 위치로 이동해 주세요. 기기가 비콘 신호를 수신하면 안내 음성이 자동으로 다시 재생됩니다.`
-      : `네, 사용 중인 기기에서 모든 전시 비콘을 다시 활성화했습니다. 다시 듣고 싶은 전시물 위치로 이동하시면 기기가 비콘 신호를 감지해 안내 음성을 자동으로 다시 재생합니다.`,
-    zh: isSpecific
-      ? `好的，已为您的设备重新开启 ${codesList} 的信标触发功能。请您走回 ${walkBackLocVi} 位置，设备接收到信标信号后就会自动为您重新播放讲解。`
-      : `好的，已为您的设备重新开启全部展品信标。您只需走回对应展品所在区域，设备捕获信标信号后便会自动为您重新播放讲解。`
-  };
-  return messages[code] || messages.vi;
-}
-
 const VI_ALL_DIACRITIC_RE = /[àáảãạăắằẳẵặâấầẩẫậèéẻẽẹêếềểễệìíỉĩịòóỏõọôốồổỗộơớờởỡợùúủũụưứừửữựỳýỷỹỵđ]/i;
 const VI_UNIQUE_DIACRITIC_RE = /[ăđơưạảấầẩẫậắằẳẵặẹẻẽếềểễệỉịọỏốồổỗộớờởỡợụủứừửữựỳỵỷỹ]/i;
 
@@ -1920,11 +1827,13 @@ const server = http.createServer(async (req, res) => {
       tier = 'voice';
     } else if (pathname === '/api/ble-scan' || pathname === '/api/beacon-trigger') {
       tier = 'ble';
+    } else if (pathname === '/api/devices/heartbeat') {
+      tier = 'heartbeat';
     } else if (pathname.startsWith('/api/beacons/') || pathname.startsWith('/api/auto-learning/') || pathname.startsWith('/api/devices/issue') || pathname.startsWith('/api/devices/revoke') || pathname === '/api/ble/calibrate') {
       tier = 'admin';
     }
     let rl;
-    if (tier === 'voice' || tier === 'ble') {
+    if (tier === 'voice' || tier === 'ble' || tier === 'heartbeat') {
       const rawDevHeader = req.headers['x-device-id'] || parsedUrl.query.device_id || '';
       const safeDevKey = String(rawDevHeader).replace(/[^a-zA-Z0-9_\-:.]/g, '').slice(0, 64);
       if (safeDevKey) {
@@ -2176,6 +2085,7 @@ const server = http.createServer(async (req, res) => {
       const responsePayload = {
         status: 'success',
         action: 'PLAY_AUDIO',
+        replay_policy: 'once_per_visit',
         code: target.code,
         artifact_id: target.id,
         artifact_name: artifactNameOut,
@@ -2273,6 +2183,8 @@ const server = http.createServer(async (req, res) => {
       }
       const devCtx = bleManager.getOrCreateDevice(deviceId);
       devCtx.stats.voiceRequests++;
+      devCtx.playbackState = 'asking_ai';
+      broadcastSSE('DEVICE_STATUS', bleManager.getDeviceHealthSnapshot(deviceId));
       const myVoiceSeq = ++devCtx.activeVoiceSeq;
 
       const rawEndSpeech = Number(payload.end_speech_time || req.headers['x-end-speech-time'] || 0);
@@ -2303,6 +2215,28 @@ const server = http.createServer(async (req, res) => {
                              (Array.isArray(beacons) && beacons[0]) ||
                              SAFE_FALLBACK_BEACON;
 
+      if (!isEmptySpeech && wantsNarrationReplay(questionText, lockedLang)) {
+        // Return a typed local-SD command after STT. No LLM/TTS or audio download.
+        const response = {
+          status: 'success', action: 'REARM_NARRATION', control_version: 1,
+          replay_policy: 'once_per_round', replay_scope: '001_002',
+          device_id: deviceId, voice_seq: myVoiceSeq, superseded: false,
+          question: questionText, transcribed_question: transcribedText || questionText,
+          reply_text: 'Đã mở lượt nghe mới cho bài 1 và 2. Thiết bị chờ beacon gần nhất; chưa có beacon thì chưa phát.',
+          ai_source: 'Narration replay command', audio_mode: 'LOCAL_SD_CONTROL',
+          locked_language: lockedLang, stt_measurement: sttInfo, timestamp: Date.now()
+        };
+        devCtx.playbackState = 'paused';
+        devCtx.latestVoicePayload = response;
+        serverState.latestVoice = response;
+        serverState.isVoiceProcessing = false;
+        serverState.lastUpdate = response.timestamp;
+        broadcastSSE('VOICE_RESPONSE', response);
+        broadcastSSE('DEVICE_STATUS', bleManager.getDeviceHealthSnapshot(deviceId));
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        return res.end(JSON.stringify(response));
+      }
+
       // Báo SSE bắt đầu đo
       serverState.isVoiceProcessing = true;
       serverState.voiceProcessingQuestion = questionText || '(Không nhận rõ giọng nói)';
@@ -2316,44 +2250,16 @@ const server = http.createServer(async (req, res) => {
         tEndSpeech: tEndSpeech
       });
 
-      // BƯỚC 1: KIỂM TRA YÊU CẦU MỞ LẠI BEACON (NGHE LẠI KHI ĐI QUA LẦN SAU) HOẶC HỎI KIEMTHU AI
+      // BƯỚC 1: HỎI BỘ NÃO KIEMTHU AI VỚI CHẾ ĐỘ KHÓA NGÔN NGỮ CỨNG + TRÍ NHỚ HỘI THOẠI ĐA LƯỢT
       const tAiStart = Date.now();
-      let beaconRearmResult = null;
-      const replayIntent = isEmptySpeech ? null : detectBeaconReplayRequest(questionText, beacons);
-      let kiemthuResult;
-      if (isEmptySpeech) {
-        kiemthuResult = {
-          reply: getEmptySpeechReply(lockedLang),
-          intent: 'CLARIFICATION',
-          source: 'STT Silence / Noise Guard',
-          latencyMs: 1
-        };
-      } else if (replayIntent) {
-        const rearmInfo = bleManager.rearmBeacons(deviceId, replayIntent.targetBeacons);
-        const rearmedCodes = rearmInfo.all ? beacons.map(b => b.code) : rearmInfo.codes;
-        beaconRearmResult = {
-          rearmed: true,
-          all_beacons: rearmInfo.all,
-          rearmed_beacons: rearmedCodes,
-          device_id: deviceId
-        };
-        const replayReplyText = buildBeaconReplayReply(rearmInfo, replayIntent.targetBeacons, lockedLang, beacons);
-        kiemthuResult = {
-          reply: replayReplyText,
-          intent: 'BEACON_REARM_REPLAY',
-          source: 'BLE Beacon Replay Controller',
-          latencyMs: Math.max(1, Date.now() - tAiStart)
-        };
-        broadcastSSE('BEACON_REARMED', {
-          device_id: deviceId,
-          all_beacons: rearmInfo.all,
-          rearmed_beacons: rearmedCodes,
-          timestamp: Date.now()
-        });
-        console.log(`🔓 [Beacon Replay] Thiết bị ${deviceId} đã mở lại beacon: ${rearmInfo.all ? 'TẤT CẢ' : rearmedCodes.join(', ')}`);
-      } else {
-        kiemthuResult = await queryKiemThuAI(questionText, currentArtifact, reqSessionId, lockedLang);
-      }
+      const kiemthuResult = isEmptySpeech
+        ? {
+            reply: getEmptySpeechReply(lockedLang),
+            intent: 'CLARIFICATION',
+            source: 'STT Silence / Noise Guard',
+            latencyMs: 1
+          }
+        : await queryKiemThuAI(questionText, currentArtifact, reqSessionId, lockedLang);
       const tAiDone = Date.now();
 
       const fullReply = kiemthuResult.reply;
@@ -2435,9 +2341,6 @@ const server = http.createServer(async (req, res) => {
       const voiceResponse = {
         status: 'success',
         action: 'PLAY_VOICE_REPLY',
-        beacon_rearmed: Boolean(beaconRearmResult),
-        rearmed_beacons: beaconRearmResult ? beaconRearmResult.rearmed_beacons : [],
-        all_beacons_rearmed: beaconRearmResult ? beaconRearmResult.all_beacons : false,
         current_artifact: currentArtifact.artifact_name,
         code: currentArtifact.code,
         input_mode: inputAudioFile ? 'ESP32_WAV_RECORDING' : 'JSON_TEXT',
@@ -2481,6 +2384,8 @@ const server = http.createServer(async (req, res) => {
 
       serverState.isVoiceProcessing = false;
       if (!isSuperseded) {
+        devCtx.playbackState = 'reply_ready';
+        broadcastSSE('DEVICE_STATUS', bleManager.getDeviceHealthSnapshot(deviceId));
         devCtx.latestVoicePayload = voiceResponse;
         serverState.latestVoice = voiceResponse;
         serverState.lastUpdate = Date.now();
@@ -2509,6 +2414,25 @@ const server = http.createServer(async (req, res) => {
       const msg = status === 413 ? err.message : (status === 400 ? 'Invalid request payload' : 'Internal voice processing error');
       return safeErrorResponse(res, status, msg, err);
     }
+  }
+
+  if (req.method === 'GET' && pathname === '/api/content/manifest') {
+    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+    return res.end(JSON.stringify(contentCatalog.manifest(loadBeacons())));
+  }
+
+  if (req.method === 'POST' && pathname === '/api/beacons/confirm-audio') {
+    const adminCheck = verifyAdminRequest(req);
+    if (!adminCheck.ok) return safeErrorResponse(res, adminCheck.statusCode, adminCheck.error);
+    try {
+      const data = await parseJsonBody(req);
+      const beacon = loadBeacons().find(b => b.code === data.code);
+      if (!beacon || data.listened_and_verified !== true) return safeErrorResponse(res, 400, 'Cần chọn hiện vật và xác nhận đã nghe WAV khớp nội dung.');
+      const artifact = contentCatalog.confirmAudio(beacon, data.expected_version, data.audio_sha256);
+      broadcastSSE('CONTENT_UPDATED', { code: beacon.code });
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify({ success: true, artifact }));
+    } catch (err) { return safeErrorResponse(res, err.statusCode || 500, err.statusCode ? err.message : 'Không thể xác nhận WAV', err); }
   }
 
   // 6. API QUẢN TRỊ BEACON — FAIL-CLOSED MẶC ĐỊNH (BẮT BUỘC ADMIN_API_KEY + INPUT VALIDATION + ATOMIC SAVE)
@@ -2723,6 +2647,8 @@ const server = http.createServer(async (req, res) => {
   if (req.method === 'POST' && pathname === '/api/devices/heartbeat') {
     try {
       const data = await parseJsonBody(req);
+      const validation = validateHeartbeat(data);
+      if (!validation.valid) return safeErrorResponse(res, 400, validation.error);
       const devId = sanitizeStringInput(data.device_id || req.headers['x-device-id'] || '', 64);
       if (!devId) {
         res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
@@ -2733,15 +2659,11 @@ const server = http.createServer(async (req, res) => {
         res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' });
         return res.end(JSON.stringify({ status: 'error', error: devAuth.reason }));
       }
-      const health = bleManager.recordHeartbeat(devId, data);
-      const hwReset = bleManager.consumePendingHardwareReset(devId);
+      const contentStatus = contentCatalog.compareSd(loadBeacons(), data.content_versions || []);
+      const health = bleManager.recordHeartbeat(devId, { ...data, content_status: contentStatus });
+      broadcastSSE('DEVICE_STATUS', health);
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-      return res.end(JSON.stringify({
-        success: true,
-        device: health,
-        rearm_beacons: Boolean(hwReset),
-        rearmed_codes: hwReset ? hwReset.codes : []
-      }));
+      return res.end(JSON.stringify({ success: true, device: health }));
     } catch (err) {
       return safeErrorResponse(res, err.statusCode || 400, 'Invalid heartbeat payload', err);
     }
@@ -2967,6 +2889,6 @@ module.exports = {
   isTextInLanguage,
   translateTextStrict,
   normalizeForeignQueryForLookup,
-  detectBeaconReplayRequest,
-  ttsEngine
+  ttsEngine,
+  contentCatalog
 };

@@ -17,7 +17,10 @@ data/device_keys.json
 data/backups/
 data/ble_calibration.json
 data/visitor_feedback.json
+data/content_versions.json
+sd-export/
 kiemthu/data/backups/
 kiemthu/data/visitor_feedback.json
 kiemthu/data/.semantic_index_cache*
 esp32_firmware/secrets.h
+esp32_firmware/**/secrets.h

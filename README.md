@@ -1,5 +1,7 @@
 # 🏛️ ESP32 BLE Beacon Tour Guide & Dialogue Server
 
+> **Bản fast-once2 cho ESP32-S3:** xem [luật phát một lần, chuyển nhanh và yêu cầu nghe lại qua mic](docs/FAST_ONCE2.md), cùng [hướng dẫn đồng bộ Hub và SD](docs/HUB_SYNC.md). Firmware khuyến nghị ở `esp32_firmware/TwoGuide/TwoGuide.ino` (core 3.3.12); firmware cũ ở thư mục cha vẫn được giữ để tham khảo. Hub tự chọn/phát SD; câu hỏi và yêu cầu nghe lại dùng `/api/hub/ask`.
+
 Hệ thống máy chủ điều hướng và cấp phát kịch bản hội thoại tự động cho vi điều khiển **ESP32** dựa trên công nghệ định vị cự ly gần **Bluetooth Low Energy (BLE / iBeacon)**.
 
 ---

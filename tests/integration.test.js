@@ -2,6 +2,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const http = require('http');
 const path = require('path');
+const fs = require('fs');
 
 process.env.NODE_ENV = 'test';
 process.env.KIEMTHU_IN_PROCESS = 'true';
@@ -14,7 +15,8 @@ delete process.env.GROQ_API_KEY; // Chạy deterministic offline không phụ th
 process.env.TTS_PROVIDER = 'google'; // KHÔNG bao giờ đốt credit ElevenLabs khi chạy test tự động!
 delete process.env.ELEVENLABS_API_KEY;
 
-const { server, rateLimiter, ttsEngine } = require('../server');
+const { server, rateLimiter, ttsEngine, beaconsStore, contentCatalog } = require('../server');
+const originalGooglePcm = ttsEngine.synthesizeGooglePcmFull;
 const { autoLearningStore } = require(path.join(__dirname, '..', 'kiemthu', 'engine', 'auto_learning_store'));
 
 let baseUrl = '';
@@ -50,13 +52,67 @@ function request(method, reqPath, { headers = {}, body = null } = {}) {
 }
 
 test.before(async () => {
+  // Keep integration tests offline while retaining the real WAV/stream pipeline.
+  ttsEngine.synthesizeGooglePcmFull = async () => ({ pcm: Buffer.alloc(4000, 12), complete: true });
   rateLimiter.reset();
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   baseUrl = `http://127.0.0.1:${server.address().port}`;
 });
 
 test.after(async () => {
+  ttsEngine.synthesizeGooglePcmFull = originalGooglePcm;
   await new Promise(resolve => server.close(resolve));
+});
+
+test('Hub sync HTTP: heartbeat validation/isolation, manifest, admin version confirmation and stale SD', async () => {
+  const before = await request('GET', '/api/state');
+  const manifest = await request('GET', '/api/content/manifest');
+  assert.equal(manifest.status, 200);
+  assert.equal(manifest.json.replay_policy, 'once_per_visit');
+  const first = manifest.json.artifacts[0];
+  const headers = { 'Content-Type': 'application/json', 'X-Admin-Key': process.env.ADMIN_API_KEY };
+  const savedBeacons = beaconsStore.readSync();
+  const versionsExisted = fs.existsSync(contentCatalog.store.filePath);
+  const savedVersions = contentCatalog.store.readSync();
+  try {
+    const denied = await request('POST', '/api/beacons/update', { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: savedBeacons[0].id }) });
+    assert.equal(denied.status, 401);
+    const invalid = await request('POST', '/api/devices/heartbeat', { headers, body: JSON.stringify({ device_id: 'SYNC_BAD', sd_ready: 'true' }) });
+    assert.equal(invalid.status, 400);
+    const confirmed = await request('POST', '/api/beacons/confirm-audio', { headers, body: JSON.stringify({
+      code: first.code, expected_version: first.content_version, audio_sha256: first.audio_sha256, listened_and_verified: true
+    }) });
+    assert.equal(confirmed.status, 200);
+    const heartbeat = await request('POST', '/api/devices/heartbeat', { headers, body: JSON.stringify({
+      device_id: 'SYNC_A', current_code: first.code, playback_state: 'recording', sd_ready: true,
+      content_versions: [{ code: first.code, version: first.content_version, declared_size: first.audio_size, file_size: first.audio_size }]
+    }) });
+    assert.equal(heartbeat.status, 200);
+    assert.equal(heartbeat.json.device.playback_state, 'recording');
+    assert.equal(heartbeat.json.device.content_status[0].status, 'declared_current');
+    await request('POST', '/api/devices/heartbeat', { headers, body: JSON.stringify({ device_id: 'SYNC_B', current_code: '002', playback_state: 'playing', sd_ready: false }) });
+    const health = await request('GET', '/api/devices/health');
+    assert.equal(health.json.devices.find(d => d.device_id === 'SYNC_A').active_beacon_code, first.code);
+    assert.equal(health.json.devices.find(d => d.device_id === 'SYNC_B').sd_ready, false);
+    const after = await request('GET', '/api/state');
+    assert.deepEqual(after.json.latestBeacon, before.json.latestBeacon, 'heartbeat does not trigger browser audio');
+    const edited = await request('POST', '/api/beacons/update', { headers, body: JSON.stringify({
+      id: savedBeacons[0].id, text: savedBeacons[0].dialogue.text + ' Nội dung kiểm tra phiên bản.'
+    }) });
+    assert.equal(edited.status, 200);
+    const staleConfirm = await request('POST', '/api/beacons/confirm-audio', { headers, body: JSON.stringify({
+      code: first.code, expected_version: first.content_version, audio_sha256: first.audio_sha256, listened_and_verified: true
+    }) });
+    assert.equal(staleConfirm.status, 409);
+    const stale = await request('POST', '/api/devices/heartbeat', { headers, body: JSON.stringify({
+      device_id: 'SYNC_A', content_versions: [{ code: first.code, version: first.content_version, declared_size: first.audio_size, file_size: first.audio_size }]
+    }) });
+    assert.equal(stale.json.device.content_status[0].status, 'outdated');
+  } finally {
+    beaconsStore.writeSync(savedBeacons);
+    if (versionsExisted) contentCatalog.store.writeSync(savedVersions);
+    else if (fs.existsSync(contentCatalog.store.filePath)) fs.unlinkSync(contentCatalog.store.filePath);
+  }
 });
 
 test('Integration 1: /health reports full KB + LocalSemanticIndex + Auto-Learning 2.0 stats', async () => {
@@ -392,63 +448,4 @@ test('Integration 8: Shared Wi-Fi NAT rate-limit isolates per-device & 10 concur
     ttsEngine.elevenLabsApiKey = origKey;
     ttsEngine.clearCache();
   }
-});
-
-test('Integration 9: Asking AI to replay opens beacon lock for that device so next BLE pass triggers again', async () => {
-  const devId = 'ESP32_REPLAY_INT_' + Date.now();
-  const s1 = await request('POST', '/api/ble-scan', {
-    headers: { 'Content-Type': 'application/json', 'X-Device-Id': devId },
-    body: JSON.stringify({ device_id: devId, beacon_mac: 'AA:BB:CC:DD:EE:01', rssi: -60 })
-  });
-  assert.equal(s1.status, 200);
-  assert.equal(s1.json.action, 'PLAY_AUDIO');
-  assert.equal(s1.json.code, '001');
-
-  // Quét lại ngay -> phải bị chặn bởi cooldown
-  const s2 = await request('POST', '/api/ble-scan', {
-    headers: { 'Content-Type': 'application/json', 'X-Device-Id': devId },
-    body: JSON.stringify({ device_id: devId, beacon_mac: 'AA:BB:CC:DD:EE:01', rssi: -60 })
-  });
-  assert.equal(s2.status, 200);
-  assert.equal(s2.json.status, 'cooldown');
-  assert.equal(s2.json.action, 'SKIP_COOLDOWN');
-
-  // Nói với AI muốn nghe lại Trống Đồng -> AI mở khóa lại beacon 001 cho đúng thiết bị này
-  const askReplay = await request('POST', '/api/hub/ask', {
-    headers: { 'Content-Type': 'application/json', 'X-Device-Id': devId },
-    body: JSON.stringify({
-      device_id: devId,
-      code: '002',
-      language: 'vi',
-      voice_text: 'Tôi muốn nghe lại Trống Đồng, mở lại beacon cho thiết bị này giúp tôi'
-    })
-  });
-  assert.equal(askReplay.status, 200);
-  assert.equal(askReplay.json.beacon_rearmed, true);
-  assert.ok(Array.isArray(askReplay.json.rearmed_beacons) && askReplay.json.rearmed_beacons.includes('001'));
-  assert.ok(/mở lại|beacon|Trống Đồng/i.test(askReplay.json.reply_text));
-  assert.ok(/đi lại|Gian Trưng Bày Số 1|bắt được sóng beacon/i.test(askReplay.json.reply_text), `Replay reply must guide visitor back to spot: ${askReplay.json.reply_text}`);
-
-  // Thiết bị đi lại gần beacon 001 -> phát lại thuyết minh ngay!
-  const s3 = await request('POST', '/api/ble-scan', {
-    headers: { 'Content-Type': 'application/json', 'X-Device-Id': devId },
-    body: JSON.stringify({ device_id: devId, beacon_mac: 'AA:BB:CC:DD:EE:01', rssi: -60 })
-  });
-  assert.equal(s3.status, 200);
-  assert.equal(s3.json.action, 'PLAY_AUDIO');
-  assert.equal(s3.json.code, '001');
-
-  // Heartbeat báo về cho ESP32 cờ rearm_beacons = true (chỉ nhận 1 lần)
-  const hb1 = await request('POST', '/api/devices/heartbeat', {
-    headers: { 'Content-Type': 'application/json', 'X-Device-Id': devId },
-    body: JSON.stringify({ device_id: devId })
-  });
-  assert.equal(hb1.status, 200);
-  assert.equal(hb1.json.rearm_beacons, true);
-  const hb2 = await request('POST', '/api/devices/heartbeat', {
-    headers: { 'Content-Type': 'application/json', 'X-Device-Id': devId },
-    body: JSON.stringify({ device_id: devId })
-  });
-  assert.equal(hb2.status, 200);
-  assert.equal(hb2.json.rearm_beacons, false);
 });

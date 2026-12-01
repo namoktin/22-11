@@ -1,0 +1,3 @@
+#pragma once
+#define WIFI_SSID_STR "YOUR_2_4_GHZ_WIFI"
+#define WIFI_PASS_STR "YOUR_WIFI_PASSWORD"

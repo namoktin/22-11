@@ -24,6 +24,10 @@ class BleAndDeviceManager {
     this.minStableHits = Number(process.env.BLE_STABLE_HITS) || 2;      // Số lần quét liên tiếp để đổi vùng ổn định
     this.defaultRssiThreshold = Number(process.env.BLE_MIN_RSSI) || -78;
     this.offlineThresholdMs = Number(process.env.DEVICE_OFFLINE_MS) || 45 * 1000;
+    this.missingMs = Number(process.env.BLE_MISSING_MS) || 2500;
+    this.leaveMs = Number(process.env.BLE_LEAVE_MS) || 2000;
+    this.exitMarginDb = Number(process.env.BLE_EXIT_MARGIN_DB) || 4;
+    this.revisitLockMs = Number(process.env.BLE_REVISIT_LOCK_MS) || 3000;
 
     // Trạng thái cách ly theo từng thiết bị: deviceId -> DeviceContext
     this.devices = new Map();
@@ -77,13 +81,17 @@ class BleAndDeviceManager {
         activeBeaconId: null,
         activeBeaconCode: null,
         activeZoneEnteredAt: 0,
+        activeOutsideSince: null,
+        beaconSeenAt: new Map(),
+        playbackState: 'unknown',
+        sdReady: null,
+        contentStatus: [],
+        replayPolicy: 'once_per_visit',
+        narrationStartedMask: null,
         candidateBeaconId: null,
         candidateStableCount: 0,
         emaRssiByBeacon: new Map(),     // beaconId -> smoothedRssi
         cooldownByBeacon: new Map(),    // beaconId -> lastTriggeredAtMs
-        rearmedBeaconIds: new Set(),    // beaconId được AI mở khóa lại để phát lại khi khách quay lại
-        rearmedAll: false,
-        pendingHardwareReset: null,
         latestBeaconPayload: null,
         latestVoicePayload: null,
         activeVoiceSeq: 0,              // Sequence number chống đảo thứ tự voice
@@ -93,7 +101,6 @@ class BleAndDeviceManager {
           bleSkippedCooldown: 0,
           bleSkippedHysteresis: 0,
           bleSkippedWeakSignal: 0,
-          bleRearms: 0,
           voiceRequests: 0,
           errors: 0,
           lastError: null
@@ -168,12 +175,27 @@ class BleAndDeviceManager {
   evaluateBleScan({ deviceId, beacon, rawRssi = null, isManual = false, force = false }) {
     const dev = this.getOrCreateDevice(deviceId);
     dev.stats.bleScans++;
+    const now = Date.now();
+    const releaseActive = () => {
+      if (dev.activeBeaconId) dev.cooldownByBeacon.set(dev.activeBeaconId, now);
+      dev.activeBeaconId = null;
+      dev.activeOutsideSince = null;
+      dev.candidateBeaconId = null;
+      dev.candidateStableCount = 0;
+    };
+    const lastActiveSeen = dev.beaconSeenAt.get(dev.activeBeaconId);
+    if (dev.activeBeaconId && lastActiveSeen !== undefined && now - lastActiveSeen > this.missingMs) releaseActive();
 
     // Bấm test thủ công hoặc force=true -> bỏ qua lọc RSSI/cooldown để kiểm thử ngay
     if (isManual || force) {
+      if (dev.activeBeaconId && dev.activeBeaconId !== beacon.id) dev.cooldownByBeacon.set(dev.activeBeaconId, now);
       dev.activeBeaconId = beacon.id;
       dev.activeBeaconCode = beacon.code;
       dev.activeZoneEnteredAt = Date.now();
+      dev.activeOutsideSince = null;
+      dev.beaconSeenAt.set(beacon.id, now);
+      dev.candidateBeaconId = null;
+      dev.candidateStableCount = 0;
       dev.stats.bleTriggers++;
       return {
         action: 'TRIGGER',
@@ -186,7 +208,9 @@ class BleAndDeviceManager {
 
     // 1. Lọc nhiễu RSSI bằng EMA (Exponential Moving Average)
     const offset = Number(this.calibration?.beacons?.[beacon.id]?.rssiOffset || 0);
-    const hasNumericRssi = typeof rawRssi === 'number' && !isNaN(rawRssi);
+    const hasNumericRssi = typeof rawRssi === 'number' && Number.isFinite(rawRssi) && rawRssi < 0 && rawRssi >= -120;
+    if (!hasNumericRssi) return { action: 'SKIP_NO_RSSI', reason: 'Fresh valid RSSI required for automatic playback', device: dev };
+    dev.beaconSeenAt.set(beacon.id, now);
     let smoothedRssi = hasNumericRssi ? (rawRssi + offset) : -65;
 
     if (hasNumericRssi) {
@@ -202,6 +226,12 @@ class BleAndDeviceManager {
 
     // 2. Ngưỡng tín hiệu tối thiểu theo môi trường
     if (hasNumericRssi && smoothedRssi < threshold) {
+      dev.candidateBeaconId = null;
+      dev.candidateStableCount = 0;
+      if (dev.activeBeaconId === beacon.id && smoothedRssi < threshold - this.exitMarginDb) {
+        if (dev.activeOutsideSince === null) dev.activeOutsideSince = now;
+        else if (now - dev.activeOutsideSince >= this.leaveMs) releaseActive();
+      } else if (dev.activeBeaconId === beacon.id) dev.activeOutsideSince = null;
       dev.stats.bleSkippedWeakSignal++;
       return {
         action: 'SKIP_WEAK_SIGNAL',
@@ -212,6 +242,7 @@ class BleAndDeviceManager {
         device: dev
       };
     }
+    if (dev.activeBeaconId === beacon.id) dev.activeOutsideSince = null;
 
     // 3. Hysteresis & Zone Stability (chống nhảy qua lại liên tục khi khách đứng ở ranh giới 2 hiện vật!)
     if (dev.activeBeaconId && dev.activeBeaconId !== beacon.id && hasNumericRssi) {
@@ -219,6 +250,8 @@ class BleAndDeviceManager {
       const isStrongerByMargin = activeRssi === undefined || (smoothedRssi >= activeRssi + this.hysteresisDb);
 
       if (!isStrongerByMargin) {
+        dev.candidateBeaconId = null;
+        dev.candidateStableCount = 0;
         dev.stats.bleSkippedHysteresis++;
         return {
           action: 'SKIP_HYSTERESIS',
@@ -253,10 +286,10 @@ class BleAndDeviceManager {
     }
 
     // 4. Smart Cooldown theo từng cặp (deviceId, beaconId)
-    const cooldownSec = Number(beacon.cooldown_seconds || 0);
+    const cooldownSec = this.revisitLockMs / 1000;
     if (cooldownSec > 0) {
-      const lastTrig = dev.cooldownByBeacon.get(beacon.id) || 0;
-      const elapsedSec = (Date.now() - lastTrig) / 1000;
+      const lastTrig = dev.cooldownByBeacon.get(beacon.id);
+      const elapsedSec = lastTrig === undefined ? Infinity : (now - lastTrig) / 1000;
       if (elapsedSec < cooldownSec) {
         dev.stats.bleSkippedCooldown++;
         return {
@@ -270,15 +303,20 @@ class BleAndDeviceManager {
         };
       }
     }
+    if (dev.activeBeaconId === beacon.id) {
+      return { action: 'SKIP_ALREADY_VISITED', reason: 'Already narrated this visit; leave or select replay explicitly', smoothedRssi, positioning, device: dev };
+    }
 
     // Đủ điều kiện kích hoạt vùng mới ổn định!
+    if (dev.activeBeaconId) dev.cooldownByBeacon.set(dev.activeBeaconId, now);
     dev.activeBeaconId = beacon.id;
     dev.activeBeaconCode = beacon.code;
     dev.activeZoneEnteredAt = Date.now();
+    dev.activeOutsideSince = null;
     dev.candidateBeaconId = null;
     dev.candidateStableCount = 0;
-    dev.rearmedBeaconIds.delete(beacon.id);
     dev.cooldownByBeacon.set(beacon.id, Date.now());
+    dev.beaconSeenAt.set(beacon.id, now);
     dev.stats.bleTriggers++;
 
     return {
@@ -290,52 +328,6 @@ class BleAndDeviceManager {
     };
   }
 
-  /**
-   * Mở khóa lại 1 hoặc toàn bộ Beacon cho đúng deviceId khi người dùng yêu cầu nghe lại qua AI,
-   * giúp thiết bị tự phát lại thuyết minh khi đi ngang qua khu vực beacon đó lần sau.
-   */
-  rearmBeacons(deviceId, targetBeacons = null) {
-    const dev = this.getOrCreateDevice(deviceId);
-    const hasSpecificTargets = Array.isArray(targetBeacons) && targetBeacons.length > 0;
-    const prevActiveId = dev.activeBeaconId;
-
-    // Xóa khóa vùng hiện tại & mẫu RSSI cũ của vùng trước để không kẹt hysteresis khi đi lại beacon
-    dev.activeBeaconId = null;
-    dev.candidateBeaconId = null;
-    dev.candidateStableCount = 0;
-    if (prevActiveId) dev.emaRssiByBeacon.delete(prevActiveId);
-
-    if (hasSpecificTargets) {
-      const codes = [];
-      for (const b of targetBeacons) {
-        if (!b || !b.id) continue;
-        dev.cooldownByBeacon.delete(b.id);
-        dev.emaRssiByBeacon.delete(b.id);
-        dev.rearmedBeaconIds.add(b.id);
-        if (b.code) codes.push(String(b.code));
-      }
-      dev.pendingHardwareReset = { all: false, codes, at: Date.now() };
-      dev.stats.bleRearms = (dev.stats.bleRearms || 0) + 1;
-      return { deviceId: dev.deviceId, all: false, codes };
-    }
-
-    dev.cooldownByBeacon.clear();
-    dev.emaRssiByBeacon.clear();
-    dev.rearmedBeaconIds.clear();
-    dev.rearmedAll = true;
-    dev.pendingHardwareReset = { all: true, codes: ['ALL'], at: Date.now() };
-    dev.stats.bleRearms = (dev.stats.bleRearms || 0) + 1;
-    return { deviceId: dev.deviceId, all: true, codes: ['ALL'] };
-  }
-
-  consumePendingHardwareReset(deviceId) {
-    const dev = this.devices.get(deviceId);
-    if (!dev || !dev.pendingHardwareReset) return null;
-    const resetInfo = dev.pendingHardwareReset;
-    dev.pendingHardwareReset = null;
-    return resetInfo;
-  }
-
   recordHeartbeat(deviceId, telemetry = {}) {
     const dev = this.getOrCreateDevice(deviceId);
     dev.lastHeartbeatAt = Date.now();
@@ -344,8 +336,14 @@ class BleAndDeviceManager {
     if (typeof telemetry.free_heap === 'number') dev.freeHeap = telemetry.free_heap;
     if (typeof telemetry.battery_pct === 'number') dev.batteryPct = telemetry.battery_pct;
     if (telemetry.current_code) dev.activeBeaconCode = String(telemetry.current_code).slice(0, 20);
+    if (Object.hasOwn(telemetry, 'current_code') && !telemetry.current_code) dev.activeBeaconCode = null;
+    if (typeof telemetry.playback_state === 'string') dev.playbackState = telemetry.playback_state;
+    if (typeof telemetry.sd_ready === 'boolean') dev.sdReady = telemetry.sd_ready;
+    if (Array.isArray(telemetry.content_status)) dev.contentStatus = telemetry.content_status;
+    if (telemetry.replay_policy) dev.replayPolicy = telemetry.replay_policy;
+    if (Number.isInteger(telemetry.narration_started_mask)) dev.narrationStartedMask = telemetry.narration_started_mask;
     if (telemetry.last_error) {
-      dev.stats.errors++;
+      if (dev.stats.lastError?.msg !== telemetry.last_error) dev.stats.errors++;
       dev.stats.lastError = { msg: String(telemetry.last_error).slice(0, 200), at: new Date().toISOString() };
     }
     return this.getDeviceHealthSnapshot(dev.deviceId);
@@ -377,6 +375,11 @@ class BleAndDeviceManager {
       battery_pct: dev.batteryPct,
       locked_language: dev.lockedLanguage,
       active_beacon_code: dev.activeBeaconCode,
+      playback_state: dev.playbackState,
+      sd_ready: dev.sdReady,
+      content_status: dev.contentStatus,
+      replay_policy: dev.replayPolicy,
+      narration_started_mask: dev.narrationStartedMask,
       stats: { ...dev.stats }
     };
   }

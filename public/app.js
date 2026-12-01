@@ -16,6 +16,8 @@ let lastRenderedVoiceTime = 0;
 let lastRenderedBeaconTime = 0;
 let latencyTimerInterval = null;
 let pendingLocalAskUntil = 0;
+let contentManifest = [];
+let hubRefreshRunning = false;
 
 function getBrowserDeviceId() {
   try {
@@ -51,6 +53,8 @@ document.addEventListener('DOMContentLoaded', () => {
   loadBeacons();
   connectSSE();
   initVoiceForm();
+  refreshHubStatus();
+  setInterval(refreshHubStatus, 5000);
 
   // Polling đồng bộ kép 1 giây / lần
   setInterval(syncServerState, 1000);
@@ -83,6 +87,7 @@ async function loadBeacons() {
     const data = await res.json();
     currentBeacons = data.beacons || [];
     renderCards(currentBeacons);
+    await loadContentManifest();
   } catch (err) {
     console.error('Lỗi tải beacons:', err);
   }
@@ -150,6 +155,8 @@ function handleSearch(query) {
 function connectSSE() {
   if (eventSource) eventSource.close();
   eventSource = new EventSource('/api/events');
+  eventSource.addEventListener('DEVICE_STATUS', () => refreshHubStatus());
+  eventSource.addEventListener('CONTENT_UPDATED', () => loadContentManifest());
 
   eventSource.addEventListener('VOICE_PROCESSING', (e) => {
     try {
@@ -182,22 +189,12 @@ function connectSSE() {
     } catch (err) {}
   });
 
-  eventSource.addEventListener('BEACON_REARMED', (e) => {
-    try {
-      const data = JSON.parse(e.data);
-      const badge = document.getElementById('latencyEval');
-      if (badge && (!data.device_id || data.device_id === browserDeviceId)) {
-        const label = data.all_beacons ? 'tất cả beacon' : `beacon ${(data.rearmed_beacons || []).join(', ')}`;
-        badge.innerText = `🔓 Đã mở lại ${label} — đi ngang lại sẽ tự phát`;
-      }
-    } catch (err) {}
-  });
-
   eventSource.addEventListener('BEACONS_UPDATED', (e) => {
     try {
       const data = JSON.parse(e.data);
       currentBeacons = data.beacons;
       renderCards(currentBeacons);
+      loadContentManifest();
     } catch (err) {}
   });
 
@@ -687,16 +684,22 @@ function handleVoiceResponse(data) {
     lastRenderedVoiceTime = data.timestamp;
   }
 
+  if (data.action === 'REARM_NARRATION') {
+    document.getElementById('latencyMs').innerText = '—';
+    document.getElementById('latencyEval').innerText = `Server đã trả lệnh mở lượt nghe mới cho ${data.device_id}. Chờ beacon trên Hub.`;
+    document.getElementById('voiceReplyBox').style.display = 'block';
+    document.getElementById('erbSource').innerText = 'Điều khiển thuyết minh';
+    document.getElementById('erbTimeTag').innerText = 'Chờ beacon';
+    document.getElementById('voiceReplyText').innerText = `${data.transcribed_question || ''}\n\n${data.reply_text || ''}`;
+    // This response controls the requesting Hub's SD round, never browser audio.
+    return;
+  }
+
   const ms = data.latency_measurement?.time_to_first_sound_ms || 0;
   document.getElementById('latencyMs').innerText = ms;
 
   const evalElem = document.getElementById('latencyEval');
-  if (data.beacon_rearmed) {
-    const label = data.all_beacons_rearmed ? 'tất cả beacon' : `beacon ${(data.rearmed_beacons || []).join(', ')}`;
-    evalElem.innerText = `🔓 Đã mở lại ${label} (${ms}ms) — đi lại gần sẽ phát!`;
-    evalElem.style.background = '#EBFDF2';
-    evalElem.style.color = '#15803D';
-  } else if (ms < 1000) {
+  if (ms < 1000) {
     evalElem.innerText = `⚡ TIẾNG ĐẦU TIÊN VỀ TAI NGHE: ${ms}ms (< 1s - Siêu Tốc!)`;
     evalElem.style.background = '#EBFDF2';
     evalElem.style.color = '#15803D';
@@ -894,11 +897,16 @@ function openEditModal(code) {
   document.getElementById('editName').value = item.artifact_name;
   document.getElementById('editSpeaker').value = item.dialogue?.speaker || 'Thuyết Minh';
   document.getElementById('editText').value = item.dialogue?.text || '';
+  document.getElementById('editAdminKey').value = '';
+  document.getElementById('editAudioVerified').checked = false;
+  setEditFeedback('');
+  renderEditAudioVersion();
 
   document.getElementById('editModal').classList.add('active');
 }
 
 function closeEditModal() {
+  document.getElementById('editAdminKey').value = '';
   document.getElementById('editModal').classList.remove('active');
 }
 
@@ -912,18 +920,113 @@ document.getElementById('editForm').onsubmit = async (e) => {
     speaker: document.getElementById('editSpeaker').value.trim(),
     text: document.getElementById('editText').value.trim()
   };
+  const saveButton = document.getElementById('editSaveButton');
+  saveButton.disabled = true;
 
   try {
-    const res = await fetch('/api/beacons/update', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body)
-    });
-    if (res.ok) {
-      closeEditModal();
-      await loadBeacons();
-    }
+    await adminPost('/api/beacons/update', body);
+    await loadBeacons();
+    document.getElementById('editAudioVerified').checked = false;
+    setEditFeedback('Đã lưu. Nếu lời thuyết minh thay đổi, cần cập nhật và xác nhận lại WAV.');
   } catch (err) {
-    alert('Lỗi cập nhật: ' + err.message);
-  }
+    setEditFeedback(err.message, true);
+  } finally { saveButton.disabled = false; }
 };
+
+function setEditFeedback(message, error = false) {
+  const output = document.getElementById('editFeedback');
+  output.textContent = message;
+  output.dataset.error = String(error);
+}
+
+async function adminPost(endpoint, body) {
+  const key = document.getElementById('editAdminKey').value.trim();
+  if (!key) throw new Error('Bạn cần nhập khóa quản trị để thực hiện thao tác này.');
+  const response = await fetch(endpoint, { method: 'POST', headers: {
+    'Content-Type': 'application/json', 'X-Admin-Key': key
+  }, body: JSON.stringify(body) });
+  const result = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    const message = response.status === 401 ? 'Khóa quản trị không đúng.' :
+      response.status === 503 ? 'Server chưa cấu hình khóa quản trị.' : result.error || `Không thể lưu (HTTP ${response.status}).`;
+    throw new Error(message);
+  }
+  return result;
+}
+
+async function loadContentManifest() {
+  try {
+    const response = await fetch('/api/content/manifest', { cache: 'no-store' });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    contentManifest = (await response.json()).artifacts || [];
+    renderEditAudioVersion();
+  } catch { document.getElementById('editAudioVersion').textContent = 'Chưa đọc được phiên bản âm thanh từ server.'; }
+}
+
+function renderEditAudioVersion() {
+  const code = document.getElementById('editCode').value.trim();
+  const artifact = contentManifest.find(item => item.code === code);
+  const labels = { ready: 'WAV đã xác nhận', stale: 'WAV cần cập nhật/xác nhận lại', missing: 'Thiếu WAV', unverified: 'WAV chưa được xác nhận' };
+  document.getElementById('editAudioVersion').textContent = artifact
+    ? `${artifact.code} • ${labels[artifact.audio_status]} • phiên bản ${artifact.content_version}` : 'Chưa có phiên bản cho mã này.';
+  document.getElementById('confirmAudioButton').disabled = !artifact?.audio_sha256;
+}
+
+document.getElementById('confirmAudioButton').onclick = async () => {
+  const button = document.getElementById('confirmAudioButton');
+  const artifact = contentManifest.find(item => item.code === document.getElementById('editCode').value.trim());
+  if (!artifact || !document.getElementById('editAudioVerified').checked) {
+    setEditFeedback('Hãy nghe WAV, kiểm tra nội dung và đánh dấu xác nhận trước.', true); return;
+  }
+  const saved = currentBeacons.find(item => item.id === document.getElementById('editTargetId').value);
+  if (!saved || saved.code !== document.getElementById('editCode').value.trim() ||
+      saved.artifact_name !== document.getElementById('editName').value.trim() ||
+      (saved.dialogue?.text || '') !== document.getElementById('editText').value.trim() ||
+      (saved.dialogue?.speaker || '') !== document.getElementById('editSpeaker').value.trim()) {
+    setEditFeedback('Lưu các thay đổi nội dung trước khi xác nhận WAV.', true); return;
+  }
+  button.disabled = true;
+  try {
+    await adminPost('/api/beacons/confirm-audio', { code: artifact.code,
+      expected_version: artifact.content_version, audio_sha256: artifact.audio_sha256, listened_and_verified: true });
+    await loadContentManifest();
+    setEditFeedback('Đã xác nhận WAV. Có thể xuất bộ SD từ server.');
+  } catch (error) { setEditFeedback(error.message, true); }
+  finally { button.disabled = false; }
+};
+
+async function refreshHubStatus() {
+  if (hubRefreshRunning) return;
+  hubRefreshRunning = true;
+  try {
+    const response = await fetch('/api/devices/health', { cache: 'no-store' });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const data = await response.json();
+    renderHubStatus((data.devices || []).filter(device => device.last_heartbeat_at));
+  } catch {
+    document.getElementById('hubStatusMessage').textContent = 'Chưa tải được trạng thái thiết bị. Đang thử lại…';
+  } finally { hubRefreshRunning = false; }
+}
+
+function renderHubStatus(devices) {
+  const rows = document.getElementById('hubStatusRows');
+  rows.replaceChildren();
+  const activity = { idle: 'Chờ mốc', playing: 'Đang thuyết minh', paused: 'Tạm dừng', recording: 'Đang thu câu hỏi',
+    asking_ai: 'Đang hỏi AI', ai_reply: 'Đang nghe AI', reply_ready: 'Phản hồi AI đã sẵn sàng', error: 'Cần kiểm tra', unknown: 'Chưa rõ' };
+  const versionLabel = { unknown: 'Chưa có manifest SD', outdated: 'Nội dung SD cũ', file_mismatch: 'File SD không khớp kích thước',
+    server_audio_unverified: 'WAV server chưa xác nhận', declared_current: 'Phiên bản khai báo khớp' };
+  document.getElementById('hubStatusMessage').textContent = devices.length
+    ? `${devices.length} thiết bị đã gửi heartbeat. Nút nghe trên trang phát âm thanh ở trình duyệt.` : 'Chưa nhận heartbeat từ Hub.';
+  for (const device of devices) {
+    const row = document.createElement('tr');
+    const content = (device.content_status || []).map(item => `${item.code}: ${versionLabel[item.status] || 'Chưa rõ'}`).join('; ');
+    const values = [device.device_id, device.status === 'OFFLINE' ? 'Mất kết nối' : device.status === 'DEGRADED' ? 'Có lỗi' : 'Đang kết nối',
+      device.active_beacon_code || '—', activity[device.playback_state] || 'Chưa rõ', device.sd_ready === true ? 'Sẵn sàng' : device.sd_ready === false ? 'Chưa nhận thẻ' : 'Chưa rõ', content || 'Chưa có dữ liệu', device.stats?.lastError?.msg || '—'];
+    for (const value of values) { const cell = document.createElement('td'); cell.textContent = value; row.appendChild(cell); }
+    rows.appendChild(row);
+  }
+  const hub = devices.find(device => device.device_id === 'HL-18') || devices[0];
+  document.getElementById('chipDeviceId').textContent = hub?.device_id || 'Chưa nhận heartbeat';
+  document.getElementById('chipPlaybackState').textContent = !hub ? 'Chưa có dữ liệu' : hub.status === 'OFFLINE' ? 'Mất kết nối' : activity[hub.playback_state] || 'Đang kết nối';
+  document.getElementById('deviceChip').dataset.online = String(Boolean(hub && hub.status !== 'OFFLINE'));
+}

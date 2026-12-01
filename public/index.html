@@ -24,8 +24,8 @@
       <!-- CHIP TRẠNG THÁI ESP32 (GIỐNG HỆT ẢNH MẪU HL-18 100%) -->
       <div class="device-status-chip" id="deviceChip">
         <span class="status-dot"></span>
-        <span class="device-id-text" id="chipDeviceId">HL-18 • ESP32</span>
-        <span class="battery-text">🔋 100%</span>
+        <span class="device-id-text" id="chipDeviceId">Chưa nhận heartbeat</span>
+        <span class="battery-text" id="chipPlaybackState">Chưa có dữ liệu</span>
       </div>
 
       <!-- CÁC NÚT ĐIỀU HƯỚNG -->
@@ -58,6 +58,15 @@
         </div>
       </div>
     </div>
+
+    <section class="hub-status-panel" aria-labelledby="hubStatusTitle">
+      <h2 id="hubStatusTitle">Thiết bị đang hoạt động</h2>
+      <p id="hubStatusMessage" role="status">Đang chờ dữ liệu thiết bị…</p>
+      <div class="hub-table-wrap"><table class="hub-table">
+        <thead><tr><th>Thiết bị</th><th>Kết nối</th><th>Hiện vật</th><th>Hoạt động</th><th>Thẻ SD</th><th>Phiên bản nội dung</th><th>Lỗi gần nhất</th></tr></thead>
+        <tbody id="hubStatusRows"></tbody>
+      </table></div>
+    </section>
 
     <!-- BANNER ĐO ĐỘ TRỄ GIỌNG NÓI (VOICE LATENCY METER THEO PHONG CÁCH TẠP CHÍ) -->
     <section class="latency-editorial-card">
@@ -156,6 +165,11 @@
       </div>
       <form id="editForm">
         <input type="hidden" id="editTargetId">
+        <div class="form-group">
+          <label for="editAdminKey">Khóa quản trị</label>
+          <input type="password" id="editAdminKey" autocomplete="off" class="editorial-input" placeholder="Nhập khóa quản trị của server">
+          <small>Khóa chỉ dùng cho thao tác hiện tại, không lưu vào trình duyệt.</small>
+        </div>
         <div class="form-row-2">
           <div class="form-group">
             <label>Mã Tọa Độ (Code):</label>
@@ -180,7 +194,14 @@
         </div>
         <div class="modal-bottom">
           <button type="button" class="btn-cancel" onclick="closeEditModal()">Hủy</button>
-          <button type="submit" class="btn-save">Lưu Lên Server</button>
+          <button type="submit" class="btn-save" id="editSaveButton">Lưu Lên Server</button>
+        </div>
+        <p id="editFeedback" role="status" aria-live="polite"></p>
+        <div class="audio-version-box">
+          <p id="editAudioVersion">Đang đọc phiên bản âm thanh…</p>
+          <label><input type="checkbox" id="editAudioVerified"> Tôi đã nghe file WAV trên server và xác nhận đúng nội dung đã lưu.</label>
+          <button type="button" class="btn-cancel" id="confirmAudioButton">Xác nhận phiên bản WAV</button>
+          <small>Sau khi xác nhận, xuất bộ SD theo hướng dẫn để chép cả WAV và file phiên bản vào thẻ.</small>
         </div>
       </form>
     </div>
