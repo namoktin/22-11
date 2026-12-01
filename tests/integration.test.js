@@ -427,6 +427,7 @@ test('Integration 9: Asking AI to replay opens beacon lock for that device so ne
   assert.equal(askReplay.json.beacon_rearmed, true);
   assert.ok(Array.isArray(askReplay.json.rearmed_beacons) && askReplay.json.rearmed_beacons.includes('001'));
   assert.ok(/mở lại|beacon|Trống Đồng/i.test(askReplay.json.reply_text));
+  assert.ok(/đi lại|Gian Trưng Bày Số 1|bắt được sóng beacon/i.test(askReplay.json.reply_text), `Replay reply must guide visitor back to spot: ${askReplay.json.reply_text}`);
 
   // Thiết bị đi lại gần beacon 001 -> phát lại thuyết minh ngay!
   const s3 = await request('POST', '/api/ble-scan', {

@@ -1254,6 +1254,8 @@ test('Beacon Replay Re-arm: detectBeaconReplayRequest & BleAndDeviceManager.rear
 
   const naturalBanyanHit = detectBeaconReplayRequest('mở cho tôi nghe ở cây bàng hỏa lò', beacons);
   assert.ok(naturalBanyanHit && naturalBanyanHit.all === false && naturalBanyanHit.targetBeacons.some(b => b.code === '002'), 'Natural phrase "mở cho tôi nghe ở cây bàng hỏa lò" must reopen beacon 002');
+  const shortOpenHit = detectBeaconReplayRequest('mở cho tôi cây bàng', beacons);
+  assert.ok(shortOpenHit && shortOpenHit.all === false && shortOpenHit.targetBeacons.some(b => b.code === '002'), 'Short phrase "mở cho tôi cây bàng" must reopen beacon 002');
 
   const allHit = detectBeaconReplayRequest('Tôi muốn nghe lại khi đi ngang qua lần nữa', beacons);
   assert.ok(allHit && allHit.all === true);

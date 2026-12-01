@@ -1159,7 +1159,8 @@ function detectBeaconReplayRequest(question, beacons = []) {
     /\b(mo|bat)\b\s+(?:lai\s+)?(?:cho\s+(?:toi|minh|em|ban|khach)\s+)?(?:duoc\s+)?\b(nghe|phat|thuyet minh|beacon|am thanh)\b/.test(norm) ||
     /\b(nghe lai|phat lai|thuyet minh lai)\b/.test(norm) ||
     /\b(di lai|quay lai|den gan).*\b(phat lai|nghe lai)\b/.test(norm) ||
-    (/\b(mo lai|bat lai|cho nghe|bat cho)\b/.test(norm) && hasExhibitOrBeaconRef);
+    (/\b(mo|bat)\b\s+(?:lai\s+)?(?:cho\s+(?:toi|minh|em|ban|khach)\s+)?(?:o|tai|khu|khu vuc|cho|tram|beacon|ma \d{3}|trong dong|cay bang|dat hong|dai hong chung|bao kiem)/.test(norm) && hasExhibitOrBeaconRef) ||
+    (/\b(cho nghe|bat cho)\b/.test(norm) && hasExhibitOrBeaconRef);
   const isEnReplay =
     (/\b(re-?open|open|turn on|re-?arm|reset|unlock|re-?enable|activate)\b.*\b(beacon|listen|hear|audio|narration|guide|00[1-4]|drum|banyan|bell|sword)\b/i.test(raw) && !/\bopen(?:ing)?\s+hours?\b/i.test(raw)) ||
     /\b(listen|hear|play|replay)\b.*\bagain\b/i.test(raw) ||
@@ -1202,31 +1203,39 @@ function detectBeaconReplayRequest(question, beacons = []) {
     : { targetBeacons: null, all: true };
 }
 
-function buildBeaconReplayReply(rearmInfo, targetBeacons, lang = 'vi') {
+function buildBeaconReplayReply(rearmInfo, targetBeacons, lang = 'vi', allBeacons = []) {
   const code = normalizeLangCode(lang) || 'vi';
   const isSpecific = !rearmInfo.all && Array.isArray(targetBeacons) && targetBeacons.length > 0;
-  const namesVi = isSpecific ? targetBeacons.map(b => `${b.artifact_name} (Mã ${b.code})`).join(', ') : '';
+  const namesWithLocVi = isSpecific
+    ? targetBeacons.map(b => b.location ? `${b.artifact_name} (Mã ${b.code}, tại ${b.location})` : `${b.artifact_name} (Mã ${b.code})`).join(', ')
+    : '';
+  const walkBackLocVi = isSpecific
+    ? targetBeacons.map(b => b.location || b.artifact_name).join(', ')
+    : '';
+  const allListSummary = (allBeacons || [])
+    .map(b => `${b.artifact_name} (${b.location ? `${b.location} - ` : ''}Mã ${b.code})`)
+    .join('; ');
   const codesList = isSpecific ? targetBeacons.map(b => `MÃ ${b.code}`).join(', ') : '';
 
   const messages = {
     vi: isSpecific
-      ? `Dạ vâng, mình đã mở lại tín hiệu beacon cho ${namesVi} trên thiết bị của bạn rồi ạ. Khi bạn di chuyển lại gần khu vực này, hệ thống sẽ tự động phát lại thuyết minh ngay cho bạn.`
-      : `Dạ vâng, mình đã mở khóa lại toàn bộ các điểm beacon thuyết minh cho thiết bị của bạn rồi ạ. Sau này khi bạn đi ngang qua bất kỳ hiện vật nào, hệ thống sẽ tự động phát lại từ đầu cho bạn.`,
+      ? `Dạ vâng, mình đã mở lại beacon cho ${namesWithLocVi} trên thiết bị của bạn rồi ạ. Để nghe lại, bạn vui lòng đi lại đúng điểm ${walkBackLocVi} để thiết bị bắt được sóng beacon và tự động phát lại thuyết minh nhé.`
+      : `Dạ vâng, mình đã mở lại toàn bộ các điểm beacon trên thiết bị của bạn rồi ạ. Để nghe lại, bạn hãy đi quay lại đúng vị trí hiện vật muốn nghe (${allListSummary || 'các điểm trưng bày'}) để thiết bị bắt lại sóng beacon và tự động phát thuyết minh nhé.`,
     en: isSpecific
-      ? `Certainly. I have reopened the beacon for ${targetBeacons.map(b => `${b.artifact_name} (Code ${b.code})`).join(', ')} on your device. When you walk near it again, the audio guide will play automatically.`
-      : `Certainly. I have reopened all exhibit beacons on your device. Whenever you walk past any exhibit again, the audio guide will play automatically from the start.`,
+      ? `Certainly. I have reopened the beacon for ${namesWithLocVi} on your device. Please walk back to ${walkBackLocVi} so your device picks up the beacon signal and plays the audio guide again automatically.`
+      : `Certainly. I have reopened all exhibit beacons on your device. Simply walk back to any exhibit spot (${allListSummary || 'the exhibition zones'}) so your device catches the beacon signal and replays the narration automatically.`,
     fr: isSpecific
-      ? `Bien sûr, j'ai réouvert la balise beacon pour ${targetBeacons.map(b => `${b.artifact_name} (Code ${b.code})`).join(', ')} sur votre appareil. Lorsque vous vous en approcherez à nouveau, le guide audio se déclenchera automatiquement.`
-      : `Bien sûr, j'ai réactivé toutes les balises beacon sur votre appareil. Lorsque vous repasserez devant n'importe quelle œuvre, l'audioguide se déclenchera automatiquement.`,
+      ? `Bien sûr, j'ai réouvert la balise beacon pour ${namesWithLocVi} sur votre appareil. Veuillez retourner à ${walkBackLocVi} pour que votre appareil capte le signal beacon et relance automatiquement l'audioguide.`
+      : `Bien sûr, j'ai réactivé toutes les balises beacon sur votre appareil. Retournez simplement près de la zone souhaitée pour que votre appareil capte le signal beacon et relance la narration.`,
     ja: isSpecific
-      ? `かしこまりました。お客様の端末で${targetBeacons.map(b => `${b.artifact_name}（番号${b.code}）`).join('、')}のビーコンを再有効化しました。次回近づくと自動的に解説が再生されます。`
-      : `かしこまりました。お客様の端末ですべての展示ビーコンを再有効化しました。次に展示物の近くを通ると自動的に音声解説が再生されます。`,
+      ? `かしこまりました。お客様の端末で${targetBeacons.map(b => `${b.artifact_name}（番号${b.code}・${b.location || '展示エリア'}）`).join('、')}のビーコンを再有効化しました。もう一度お聞きになるには、その展示場所までお戻りください。端末がビーコンを受信すると自動で解説が再生されます。`
+      : `かしこまりました。お客様の端末ですべての展示ビーコンを再有効化しました。聞き直したい展示物の場所へお戻りいただくと、端末がビーコンを受信して自動的に音声解説を再生します。`,
     ko: isSpecific
-      ? `네, 사용 중인 기기에서 ${targetBeacons.map(b => `${b.artifact_name} (코드 ${b.code})`).join(', ')} 비콘을 다시 활성화했습니다. 다음에 해당 전시물 근처로 이동하시면 안내 음성이 자동으로 다시 재생됩니다.`
-      : `네, 사용 중인 기기에서 모든 전시 비콘을 다시 활성화했습니다. 나중에 어느 전시물 앞을 다시 지나가셔도 안내 음성이 처음부터 자동 재생됩니다.`,
+      ? `네, 사용 중인 기기에서 ${targetBeacons.map(b => `${b.artifact_name} (코드 ${b.code}, ${b.location || '전시 구역'})`).join(', ')} 비콘을 다시 활성화했습니다. 다시 들으시려면 해당 위치로 이동해 주세요. 기기가 비콘 신호를 수신하면 안내 음성이 자동으로 다시 재생됩니다.`
+      : `네, 사용 중인 기기에서 모든 전시 비콘을 다시 활성화했습니다. 다시 듣고 싶은 전시물 위치로 이동하시면 기기가 비콘 신호를 감지해 안내 음성을 자동으로 다시 재생합니다.`,
     zh: isSpecific
-      ? `好的，已为您的设备重新开启 ${codesList} 的信标触发功能。下次您再次走近该展品时，系统会自动为您重新播放讲解。`
-      : `好的，已为您的设备重新解锁全部展品信标。之后您再次走近任何展品时，系统都会自动从头为您播放讲解。`
+      ? `好的，已为您的设备重新开启 ${codesList} 的信标触发功能。请您走回 ${walkBackLocVi} 位置，设备接收到信标信号后就会自动为您重新播放讲解。`
+      : `好的，已为您的设备重新开启全部展品信标。您只需走回对应展品所在区域，设备捕获信标信号后便会自动为您重新播放讲解。`
   };
   return messages[code] || messages.vi;
 }
@@ -2328,7 +2337,7 @@ const server = http.createServer(async (req, res) => {
           rearmed_beacons: rearmedCodes,
           device_id: deviceId
         };
-        const replayReplyText = buildBeaconReplayReply(rearmInfo, replayIntent.targetBeacons, lockedLang);
+        const replayReplyText = buildBeaconReplayReply(rearmInfo, replayIntent.targetBeacons, lockedLang, beacons);
         kiemthuResult = {
           reply: replayReplyText,
           intent: 'BEACON_REARM_REPLAY',
