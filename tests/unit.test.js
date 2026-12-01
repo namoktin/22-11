@@ -1252,15 +1252,20 @@ test('Beacon Replay Re-arm: detectBeaconReplayRequest & BleAndDeviceManager.rear
   const codeHit = detectBeaconReplayRequest('Mở lại beacon mã 003 cho tôi nhé', beacons);
   assert.ok(codeHit && codeHit.all === false && codeHit.targetBeacons.some(b => b.code === '003'));
 
+  const naturalBanyanHit = detectBeaconReplayRequest('mở cho tôi nghe ở cây bàng hỏa lò', beacons);
+  assert.ok(naturalBanyanHit && naturalBanyanHit.all === false && naturalBanyanHit.targetBeacons.some(b => b.code === '002'), 'Natural phrase "mở cho tôi nghe ở cây bàng hỏa lò" must reopen beacon 002');
+
   const allHit = detectBeaconReplayRequest('Tôi muốn nghe lại khi đi ngang qua lần nữa', beacons);
   assert.ok(allHit && allHit.all === true);
 
   assert.ok(detectBeaconReplayRequest('Can you reopen the beacon so I can listen again?', beacons));
+  assert.ok(detectBeaconReplayRequest('open audio guide at banyan tree for me', beacons));
   assert.ok(detectBeaconReplayRequest('もう一度聞きたいです', beacons));
 
   // False positive guards
   assert.equal(detectBeaconReplayRequest('Giờ mở cửa Nhà tù Hỏa Lò là mấy giờ?', beacons), null);
   assert.equal(detectBeaconReplayRequest('Kể tiếp đi', beacons), null);
+  assert.equal(detectBeaconReplayRequest('Kể cho tôi nghe về cây bàng Hỏa Lò', beacons), null);
   assert.equal(detectBeaconReplayRequest('Nghe nói bảo tàng có cây bàng đúng không?', beacons), null);
 
   // Per-device BleAndDeviceManager rearm isolation

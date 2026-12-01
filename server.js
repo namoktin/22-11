@@ -1150,16 +1150,18 @@ function detectBeaconReplayRequest(question, beacons = []) {
   if (!raw) return null;
   const norm = ' ' + normalizeVnText(raw) + ' ';
 
-  const musicOrPhoneExclude = /\b(bai hat|nhac|ban nhac|dien thoai|cuoc goi|tin nhan|song|music|phone call)\b/.test(norm);
-  if (musicOrPhoneExclude) return null;
+  const musicOrPhoneExclude = /\b(bai hat|nhac|ban nhac|dien thoai|cuoc goi|tin nhan|song|music|phone call|mo cua|gio mo cua|dong cua|opening hours)\b/.test(norm);
+  if (musicOrPhoneExclude && !/\bbeacon\b/.test(norm)) return null;
 
+  const hasExhibitOrBeaconRef = /\b(beacon|tram|thiet bi|cam bien|ma \d{3}|00[1-4]|trong dong|cay bang|dat hong|dai hong chung|bao kiem|o day|khu vuc nay|cho nay)\b/.test(norm);
   const isViReplay =
-    /\b(mo lai|mo khoa|bat lai|reset|kich hoat lai|khoi phuc)\b.*\b(beacon|tram|thiet bi|cam bien|thuyet minh|ma \d{3}|tat ca)\b/.test(norm) ||
-    /\bmo\s+(lai\s+)?beacon\b/.test(norm) ||
+    /\b(mo lai|mo khoa|bat lai|reset|kich hoat lai|khoi phuc)\b.*\b(beacon|tram|thiet bi|cam bien|thuyet minh|phat lai|nghe lai|nghe|phat|ma \d{3}|00[1-4]|tat ca|toan bo|o |tai )/.test(norm) ||
+    /\b(mo|bat)\b\s+(?:lai\s+)?(?:cho\s+(?:toi|minh|em|ban|khach)\s+)?(?:duoc\s+)?\b(nghe|phat|thuyet minh|beacon|am thanh)\b/.test(norm) ||
     /\b(nghe lai|phat lai|thuyet minh lai)\b/.test(norm) ||
-    /\b(di lai|quay lai|den gan).*\b(phat lai|nghe lai)\b/.test(norm);
+    /\b(di lai|quay lai|den gan).*\b(phat lai|nghe lai)\b/.test(norm) ||
+    (/\b(mo lai|bat lai|cho nghe|bat cho)\b/.test(norm) && hasExhibitOrBeaconRef);
   const isEnReplay =
-    /\b(re-?open|re-?arm|reset|unlock|re-?enable|activate)\b.*\bbeacon/i.test(raw) ||
+    (/\b(re-?open|open|turn on|re-?arm|reset|unlock|re-?enable|activate)\b.*\b(beacon|listen|hear|audio|narration|guide|00[1-4]|drum|banyan|bell|sword)\b/i.test(raw) && !/\bopen(?:ing)?\s+hours?\b/i.test(raw)) ||
     /\b(listen|hear|play|replay)\b.*\bagain\b/i.test(raw) ||
     /\breplay\s+(the\s+)?(beacon|audio|guide|narration|exhibit|artifact)/i.test(raw);
   const isFrReplay = /(r[ée]ouvrir|r[ée]activer|r[ée]initialiser).*beacon|[ée]couter\s+[àa]\s+nouveau|r[ée][ée]couter|rejouer\s+(l['’]audio|le\s+guide|le\s+beacon)/i.test(raw);

@@ -691,7 +691,12 @@ function handleVoiceResponse(data) {
   document.getElementById('latencyMs').innerText = ms;
 
   const evalElem = document.getElementById('latencyEval');
-  if (ms < 1000) {
+  if (data.beacon_rearmed) {
+    const label = data.all_beacons_rearmed ? 'tất cả beacon' : `beacon ${(data.rearmed_beacons || []).join(', ')}`;
+    evalElem.innerText = `🔓 Đã mở lại ${label} (${ms}ms) — đi lại gần sẽ phát!`;
+    evalElem.style.background = '#EBFDF2';
+    evalElem.style.color = '#15803D';
+  } else if (ms < 1000) {
     evalElem.innerText = `⚡ TIẾNG ĐẦU TIÊN VỀ TAI NGHE: ${ms}ms (< 1s - Siêu Tốc!)`;
     evalElem.style.background = '#EBFDF2';
     evalElem.style.color = '#15803D';
