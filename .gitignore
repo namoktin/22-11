@@ -19,6 +19,7 @@ data/ble_calibration.json
 data/visitor_feedback.json
 data/content_versions.json
 data/tts_cache/
+data/*.tmp.*
 sd-export/
 kiemthu/data/backups/
 kiemthu/data/visitor_feedback.json
