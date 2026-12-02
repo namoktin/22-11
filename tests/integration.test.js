@@ -296,15 +296,20 @@ test('Integration 6: Long-passage multi-chunk ElevenLabs streaming WAV never exc
     });
     assert.equal(r.status, 200);
     assert.equal(r.json.tts_provider, 'elevenlabs');
-    assert.ok(r.json.total_chunks >= 2, `Expected multi-chunk response for long story, got ${r.json.total_chunks}`);
+    // Chống khựng: câu trả lời <= 520 ký tự trên ElevenLabs streaming được giữ NGUYÊN 1 luồng duy nhất (không cắt nhỏ gây ngắt giữa đoạn!)
+    assert.equal(r.json.total_chunks, 1, `Expected 1 seamless stream for <=520 char ElevenLabs reply, got ${r.json.total_chunks}`);
 
     const wavPath = new URL(r.json.audio_wav_url).pathname;
     const wav = await request('GET', wavPath);
     assert.equal(wav.status, 200);
     assert.equal(wav.buf.toString('ascii', 0, 4), 'RIFF');
     assert.equal(wav.buf.toString('ascii', 8, 12), 'WAVE');
-    // Tổng độ dài WAV phải chứa ĐẦY ĐỦ tất cả các đoạn (mỗi đoạn 4000 bytes PCM) -> KHÔNG mất tiếng đoạn nào!
-    assert.ok(wav.buf.length >= 44 + r.json.total_chunks * 4000, `Streamed WAV truncated: got ${wav.buf.length}B for ${r.json.total_chunks} chunks`);
+    assert.ok(wav.buf.length >= 44 + 4000, `Streamed WAV truncated: got ${wav.buf.length}B`);
+
+    // Kiểm tra thêm concurrency <= 2 khi nhiều đoạn chạy song song
+    const multiJobs = [1, 2, 3, 4].map(i => ttsEngine.synthesizeToPcm(`Đoạn kiểm thử song song số ${i} tại di tích Hỏa Lò`, 'vi'));
+    const multiResults = await Promise.all(multiJobs);
+    assert.ok(multiResults.every(b => b.length >= 4000), 'All parallel ElevenLabs chunks must complete');
     assert.ok(peakCalls <= 2, `Peak concurrent ElevenLabs calls must stay <= 2, saw ${peakCalls}`);
     assert.equal(ttsEngine.isElevenLabsActive(), true, 'Transient concurrent_limit_exceeded must NOT poison global cooldown');
   } finally {
@@ -358,18 +363,18 @@ test('Integration 7: Progressive Chunk-1 streaming returns /api/hub/ask before C
 
     assert.equal(r.status, 200);
     assert.equal(r.json.tts_provider, 'elevenlabs');
-    assert.ok(r.json.total_chunks >= 2, `Expected multi-chunk response, got ${r.json.total_chunks}`);
+    assert.equal(r.json.total_chunks, 1, `Expected 1 continuous progressive stream for <=520 char reply, got ${r.json.total_chunks}`);
     const firstChunkTtsMs = r.json.latency_measurement?.breakdown?.first_chunk_wav_ms ?? 9999;
     assert.ok(firstChunkTtsMs < 180, `Expected Chunk-1 TTFB < 180ms before 320ms tail, got ${firstChunkTtsMs}ms`);
     assert.ok(chunk1FinishedAt === 0 || askReturnedAt < chunk1FinishedAt, `Expected /api/hub/ask (${askReturnedAt}) to return BEFORE Chunk-1 EOF (${chunk1FinishedAt})`);
-    assert.ok(callSeq >= 2);
+    assert.ok(callSeq >= 1);
 
     const wavPath = new URL(r.json.audio_wav_url).pathname;
     const wav = await request('GET', wavPath);
     assert.equal(wav.status, 200);
     assert.equal(wav.buf.toString('ascii', 0, 4), 'RIFF');
     assert.equal(wav.buf.toString('ascii', 8, 12), 'WAVE');
-    assert.ok(wav.buf.length >= 44 + r.json.total_chunks * 4000, `Streamed WAV truncated: got ${wav.buf.length}B for ${r.json.total_chunks} chunks`);
+    assert.ok(wav.buf.length >= 44 + 4000, `Streamed WAV truncated: got ${wav.buf.length}B`);
   } finally {
     ttsEngine.callElevenLabsRaw = origCall;
     ttsEngine.providerPref = origPref;
@@ -448,4 +453,61 @@ test('Integration 8: Shared Wi-Fi NAT rate-limit isolates per-device & 10 concur
     ttsEngine.elevenLabsApiKey = origKey;
     ttsEngine.clearCache();
   }
+});
+
+test('Integration 9: Merged AI replay guides visitor back, sets TwoGuide rearm_mask, unlocks BLE & heartbeat', async () => {
+  const devId = 'ESP32_REPLAY_INT_' + Date.now();
+  const s1 = await request('POST', '/api/ble-scan', {
+    headers: { 'Content-Type': 'application/json', 'X-Device-Id': devId },
+    body: JSON.stringify({ device_id: devId, beacon_mac: 'AA:BB:CC:DD:EE:01', rssi: -60 })
+  });
+  assert.equal(s1.status, 200);
+  assert.equal(s1.json.action, 'PLAY_AUDIO');
+  assert.equal(s1.json.code, '001');
+
+  const s2 = await request('POST', '/api/ble-scan', {
+    headers: { 'Content-Type': 'application/json', 'X-Device-Id': devId },
+    body: JSON.stringify({ device_id: devId, beacon_mac: 'AA:BB:CC:DD:EE:01', rssi: -60 })
+  });
+  assert.equal(s2.status, 200);
+  assert.equal(s2.json.action, 'SKIP_COOLDOWN');
+
+  const askReplay = await request('POST', '/api/hub/ask', {
+    headers: { 'Content-Type': 'application/json', 'X-Device-Id': devId },
+    body: JSON.stringify({
+      device_id: devId,
+      code: '002',
+      language: 'vi',
+      voice_text: 'Tôi muốn nghe lại Trống Đồng, mở lại beacon cho thiết bị này giúp tôi'
+    })
+  });
+  assert.equal(askReplay.status, 200);
+  assert.equal(askReplay.json.action, 'PLAY_VOICE_REPLY');
+  assert.equal(askReplay.json.beacon_rearmed, true);
+  assert.equal(askReplay.json.rearm_mask, 1);
+  assert.equal(askReplay.json.control_version, 1);
+  assert.ok(Array.isArray(askReplay.json.rearmed_beacons) && askReplay.json.rearmed_beacons.includes('001'));
+  assert.ok(/đi lại|Gian Trưng Bày Số 1|bắt được sóng beacon/i.test(askReplay.json.reply_text));
+
+  const s3 = await request('POST', '/api/ble-scan', {
+    headers: { 'Content-Type': 'application/json', 'X-Device-Id': devId },
+    body: JSON.stringify({ device_id: devId, beacon_mac: 'AA:BB:CC:DD:EE:01', rssi: -60 })
+  });
+  assert.equal(s3.status, 200);
+  assert.equal(s3.json.action, 'PLAY_AUDIO');
+  assert.equal(s3.json.code, '001');
+
+  const hb1 = await request('POST', '/api/devices/heartbeat', {
+    headers: { 'Content-Type': 'application/json', 'X-Device-Id': devId },
+    body: JSON.stringify({ device_id: devId })
+  });
+  assert.equal(hb1.status, 200);
+  assert.equal(hb1.json.rearm_beacons, true);
+  assert.equal(hb1.json.rearm_info?.mask, 1);
+  const hb2 = await request('POST', '/api/devices/heartbeat', {
+    headers: { 'Content-Type': 'application/json', 'X-Device-Id': devId },
+    body: JSON.stringify({ device_id: devId })
+  });
+  assert.equal(hb2.status, 200);
+  assert.equal(hb2.json.rearm_beacons, false);
 });

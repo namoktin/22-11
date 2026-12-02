@@ -141,7 +141,31 @@ class SafeJsonStore {
     JSON.parse(serialized);
     const tmpPath = `${this.filePath}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 6)}`;
     fs.writeFileSync(tmpPath, serialized, 'utf8');
-    fs.renameSync(tmpPath, this.filePath);
+    let renamed = false;
+    let lastRenameErr = null;
+    for (let attempt = 0; attempt < 6; attempt++) {
+      try {
+        fs.renameSync(tmpPath, this.filePath);
+        renamed = true;
+        break;
+      } catch (err) {
+        lastRenameErr = err;
+        if (err && (err.code === 'EPERM' || err.code === 'EBUSY' || err.code === 'EACCES') && attempt < 5) {
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15 * (attempt + 1));
+          continue;
+        }
+        break;
+      }
+    }
+    if (!renamed) {
+      if (lastRenameErr && (lastRenameErr.code === 'EPERM' || lastRenameErr.code === 'EBUSY')) {
+        fs.copyFileSync(tmpPath, this.filePath);
+        try { fs.unlinkSync(tmpPath); } catch {}
+      } else {
+        try { fs.unlinkSync(tmpPath); } catch {}
+        throw lastRenameErr;
+      }
+    }
     return true;
   }
 

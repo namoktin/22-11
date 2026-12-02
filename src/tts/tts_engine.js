@@ -15,6 +15,8 @@
 
 const https = require('https');
 const crypto = require('crypto');
+const fs = require('fs');
+const path = require('path');
 
 const ELEVENLABS_HOST = 'api.elevenlabs.io';
 
@@ -284,28 +286,51 @@ function sanitizeTextForSpeech(text, lang = 'vi') {
 }
 
 /**
- * Xác định độ dài chunk tối ưu theo ngôn ngữ & nhà cung cấp TTS:
- * - ElevenLabs đọc nguyên cụm dài cực mượt (nên chunk lớn hơn -> ít request hơn, ngữ điệu tự nhiên hơn!)
- * - Google TTS giới hạn cứng ~185 ký tự và CJK nên ngắt ngắn hơn để phát tiếng đầu nhanh (~250-400ms).
+ * Làm mượt ranh giới đoạn PCM 16kHz 16-bit mono (fade-in/fade-out 6ms) để nối đoạn KHÔNG bị tiếng tách/pop.
+ */
+function applyPcmEdgeDeclick(pcm, { fadeInMs = 6, fadeOutMs = 6, sampleRate = 16000 } = {}) {
+  if (!pcm || pcm.length < 4) return pcm || Buffer.alloc(0);
+  const evenLen = pcm.length - (pcm.length % 2);
+  const out = Buffer.from(pcm.subarray(0, evenLen));
+  const totalSamples = evenLen / 2;
+  const inSamples = Math.min(Math.floor((sampleRate * fadeInMs) / 1000), Math.floor(totalSamples / 2));
+  const outSamples = Math.min(Math.floor((sampleRate * fadeOutMs) / 1000), Math.floor(totalSamples / 2));
+
+  for (let i = 0; i < inSamples; i++) {
+    const gain = i / inSamples;
+    const sample = out.readInt16LE(i * 2);
+    out.writeInt16LE(Math.max(-32768, Math.min(32767, Math.round(sample * gain))), i * 2);
+  }
+  for (let i = 0; i < outSamples; i++) {
+    const idx = totalSamples - 1 - i;
+    const gain = i / outSamples;
+    const sample = out.readInt16LE(idx * 2);
+    out.writeInt16LE(Math.max(-32768, Math.min(32767, Math.round(sample * gain))), idx * 2);
+  }
+  return out;
+}
+
+/**
+ * Xác định độ dài chunk tối ưu chống khựng theo ngôn ngữ & nhà cung cấp TTS:
+ * - ElevenLabs hỗ trợ HTTP byte-by-byte /stream PCM: câu trả lời <= singleStreamMax giữ NGUYÊN 1 luồng liên tục (0ms ngắt giữa đoạn!);
+ *   câu trả lời rất dài mới tách đoạn, với Đoạn 1 đủ dài (~240 ký tự ≈ 8–10 giây nói) để Đoạn 2 tổng hợp xong song song trước khi Đoạn 1 phát hết!
+ * - Google TTS giới hạn ~185 ký tự/lượt: Đoạn 1 ~125 ký tự (~4.5s nói) đủ dư thời gian ghép Đoạn 2 không bị khựng.
  */
 function getChunkProfile(lang = 'vi', useElevenLabs = false, modelId = DEFAULT_ELEVENLABS_MODEL) {
   const code = normalizeLang(lang);
   if (useElevenLabs) {
     if (isElevenV3Model(modelId)) {
-      // eleven_v3 đọc giàu cảm xúc & chuẩn 6 thanh điệu:
-      // - Đoạn đầu siêu gọn (~80 ký tự) + HTTP /stream PCM -> phát tiếng đầu ngay khi nhận byte đầu tiên!
-      // - Các đoạn sau gộp dài hơn (~440 ký tự) để câu trả lời dài 900-1200 ký tự chỉ còn 2-3 đoạn -> tránh đụng trần concurrency & liền mạch hơn!
-      if (code === 'ja' || code === 'zh') return { firstMax: 42, maxChunk: 240 };
-      if (code === 'ko') return { firstMax: 55, maxChunk: 300 };
-      return { firstMax: 80, maxChunk: 440 };
+      if (code === 'ja' || code === 'zh') return { firstMax: 120, maxChunk: 260, singleStreamMax: 280 };
+      if (code === 'ko') return { firstMax: 160, maxChunk: 340, singleStreamMax: 360 };
+      return { firstMax: 240, maxChunk: 480, singleStreamMax: 520 };
     }
-    if (code === 'ja' || code === 'zh') return { firstMax: 70, maxChunk: 260 };
-    if (code === 'ko') return { firstMax: 95, maxChunk: 320 };
-    return { firstMax: 185, maxChunk: 450 };
+    if (code === 'ja' || code === 'zh') return { firstMax: 110, maxChunk: 260, singleStreamMax: 280 };
+    if (code === 'ko') return { firstMax: 150, maxChunk: 340, singleStreamMax: 360 };
+    return { firstMax: 240, maxChunk: 480, singleStreamMax: 520 };
   }
-  if (code === 'ja' || code === 'zh') return { firstMax: 34, maxChunk: 76 };
-  if (code === 'ko') return { firstMax: 48, maxChunk: 108 };
-  return { firstMax: 68, maxChunk: 148 };
+  if (code === 'ja' || code === 'zh') return { firstMax: 52, maxChunk: 78 };
+  if (code === 'ko') return { firstMax: 78, maxChunk: 120 };
+  return { firstMax: 125, maxChunk: 168 };
 }
 
 function splitLongSegmentSafely(segment, maxLen = 148) {
@@ -355,25 +380,56 @@ function splitIntoAudioChunks(fullText, maxChunkChars = null, lang = 'vi', optio
   const sentences = rawSentences.map(s => s.replace(/__DOT__/g, '.').trim()).filter(Boolean);
   if (sentences.length === 0) return [clean.replace(/__DOT__/g, '.').replace(/__COLON__/g, ':')];
 
+  const joiner = (code === 'ja' || code === 'zh') ? '' : ' ';
+  const restoredFull = clean.replace(/__DOT__/g, '.').replace(/__COLON__/g, ':').trim();
+
+  // Nếu dùng ElevenLabs HTTP streaming & tổng độ dài nằm trong ngưỡng singleStreamMax (không ép maxChunkChars),
+  // giữ NGUYÊN 1 luồng liên tục -> vừa phát tiếng đầu nhanh (~1s), vừa KHÔNG BAO GIỜ khựng giữa các đoạn!
+  if (!maxChunkChars && profile.singleStreamMax && restoredFull.length <= profile.singleStreamMax) {
+    return [restoredFull];
+  }
+
   const chunks = [];
-  const s0 = sentences[0];
-  let firstParts;
-  if (s0.length > effectiveFirst) {
-    const minCut = Math.max(10, Math.floor(effectiveFirst * 0.28));
-    const commaIdx = s0.slice(minCut, effectiveFirst).search(/[,;:—–、，；：]/);
+  let firstChunk = '';
+  let nextSentIdx = 0;
+
+  // Gom các câu ngắn mở đầu (vd: "Dạ vâng." + câu 2) vào Đoạn 1 tới ngưỡng effectiveFirst
+  // để Đoạn 1 luôn đủ thời lượng phát (~4.5–9s) cho Đoạn 2 tổng hợp xong ở nền không bị khựng!
+  while (nextSentIdx < sentences.length) {
+    const candidate = firstChunk ? `${firstChunk}${joiner}${sentences[nextSentIdx]}` : sentences[nextSentIdx];
+    if (candidate.length <= effectiveFirst) {
+      firstChunk = candidate;
+      nextSentIdx++;
+    } else {
+      break;
+    }
+  }
+
+  let tailSegments;
+  if (firstChunk) {
+    chunks.push(firstChunk);
+    tailSegments = sentences.slice(nextSentIdx);
+  } else {
+    const s0 = sentences[0];
+    const minCut = Math.max(24, Math.floor(effectiveFirst * 0.45));
+    const windowTail = s0.slice(minCut, effectiveFirst);
+    let commaIdx = -1;
+    for (let i = windowTail.length - 1; i >= 0; i--) {
+      if (/[,;:—–、，；：]/.test(windowTail[i])) {
+        commaIdx = i;
+        break;
+      }
+    }
+    let firstParts;
     if (commaIdx !== -1) {
       const cut = minCut + commaIdx + 1;
       firstParts = [s0.slice(0, cut).trim(), ...splitLongSegmentSafely(s0.slice(cut).trim(), effectiveMax)];
     } else {
       firstParts = splitLongSegmentSafely(s0, effectiveFirst);
     }
-  } else {
-    firstParts = [s0];
+    chunks.push(firstParts[0]);
+    tailSegments = [...firstParts.slice(1), ...sentences.slice(1)];
   }
-  chunks.push(firstParts[0]);
-
-  const tailSegments = [...firstParts.slice(1), ...sentences.slice(1)];
-  const joiner = (code === 'ja' || code === 'zh') ? '' : ' ';
   let currentBuf = '';
   for (const seg of tailSegments) {
     if (seg.length > effectiveMax) {
@@ -409,12 +465,16 @@ class PluggableTtsEngine {
     decodeMp3ToPcm = null,
     trimPcmSilence = null,
     logEvent = null,
+    diskCacheDir = null,
+    maxDiskCacheFiles = 200,
     env = process.env
   } = {}) {
     this.httpsAgent = httpsAgent || new https.Agent({ keepAlive: true, maxSockets: 24, keepAliveMsecs: 15000 });
     this.decodeMp3ToPcm = decodeMp3ToPcm;
     this.trimPcmSilence = trimPcmSilence || ((b) => b);
     this.logEvent = logEvent || (() => {});
+    this.diskCacheDir = diskCacheDir ? path.resolve(diskCacheDir) : null;
+    this.maxDiskCacheFiles = Math.max(20, Number(maxDiskCacheFiles) || 200);
     this.pcmCache = new Map();
     this.inflightPcm = new Map(); // Coalesce đồng thời nhiều request giống hệt nhau tránh gọi lặp ElevenLabs
     this.maxPcmCache = 1500;
@@ -429,6 +489,7 @@ class PluggableTtsEngine {
     this.lastError = null;
     this.stats = {
       cacheHits: 0,
+      diskCacheHits: 0,
       coalescedHits: 0,
       elevenLabsOk: 0,
       elevenLabsErrors: 0,
@@ -437,7 +498,59 @@ class PluggableTtsEngine {
       googleErrors: 0
     };
 
+    if (this.diskCacheDir) {
+      try { fs.mkdirSync(this.diskCacheDir, { recursive: true }); } catch {}
+    }
+
     this.reloadConfig(env);
+  }
+
+  readDiskCache(cacheKey) {
+    if (!this.diskCacheDir || !/^[a-f0-9]{16,64}$/i.test(cacheKey)) return null;
+    const filePath = path.join(this.diskCacheDir, `${cacheKey}.pcm`);
+    try {
+      if (!fs.existsSync(filePath)) return null;
+      const buf = fs.readFileSync(filePath);
+      if (buf.length < 100 || buf.length % 2 !== 0) return null;
+      const now = new Date();
+      fs.utimes(filePath, now, now, () => {});
+      return buf;
+    } catch {
+      return null;
+    }
+  }
+
+  writeDiskCache(cacheKey, buf) {
+    if (!this.diskCacheDir || !buf || buf.length < 100 || !/^[a-f0-9]{16,64}$/i.test(cacheKey)) return;
+    const filePath = path.join(this.diskCacheDir, `${cacheKey}.pcm`);
+    const tmpPath = `${filePath}.tmp`;
+    fs.promises.mkdir(this.diskCacheDir, { recursive: true })
+      .then(() => fs.promises.writeFile(tmpPath, buf))
+      .then(() => fs.promises.rename(tmpPath, filePath))
+      .then(() => this.pruneDiskCacheIfNeeded())
+      .catch(() => { fs.promises.unlink(tmpPath).catch(() => {}); });
+  }
+
+  async pruneDiskCacheIfNeeded() {
+    if (!this.diskCacheDir) return;
+    try {
+      const names = (await fs.promises.readdir(this.diskCacheDir)).filter(f => f.endsWith('.pcm'));
+      if (names.length <= this.maxDiskCacheFiles) return;
+      const entries = await Promise.all(names.map(async name => {
+        const full = path.join(this.diskCacheDir, name);
+        try {
+          const st = await fs.promises.stat(full);
+          return { full, mtimeMs: st.mtimeMs };
+        } catch {
+          return { full, mtimeMs: 0 };
+        }
+      }));
+      entries.sort((a, b) => a.mtimeMs - b.mtimeMs);
+      const excess = entries.length - this.maxDiskCacheFiles;
+      for (let i = 0; i < excess; i++) {
+        await fs.promises.unlink(entries[i].full).catch(() => {});
+      }
+    } catch {}
   }
 
   reloadConfig(env = process.env) {
@@ -845,6 +958,18 @@ class PluggableTtsEngine {
       return hit;
     }
 
+    const diskHit = this.readDiskCache(cacheKey);
+    if (diskHit) {
+      if (this.pcmCache.size >= this.maxPcmCache) {
+        const oldest = this.pcmCache.keys().next().value;
+        if (oldest) this.pcmCache.delete(oldest);
+      }
+      this.pcmCache.set(cacheKey, diskHit);
+      this.stats.cacheHits++;
+      this.stats.diskCacheHits++;
+      return diskHit;
+    }
+
     if (this.inflightPcm.has(cacheKey)) {
       this.stats.coalescedHits++;
       return await this.inflightPcm.get(cacheKey);
@@ -856,6 +981,7 @@ class PluggableTtsEngine {
         if (oldest) this.pcmCache.delete(oldest);
       }
       this.pcmCache.set(cacheKey, buf);
+      this.writeDiskCache(cacheKey, buf);
     };
 
     const jobPromise = (async () => {
@@ -930,6 +1056,23 @@ class PluggableTtsEngine {
       };
     }
 
+    const diskHit = this.readDiskCache(cacheKey);
+    if (diskHit) {
+      if (this.pcmCache.size >= this.maxPcmCache) {
+        const oldest = this.pcmCache.keys().next().value;
+        if (oldest) this.pcmCache.delete(oldest);
+      }
+      this.pcmCache.set(cacheKey, diskHit);
+      this.stats.cacheHits++;
+      this.stats.diskCacheHits++;
+      return {
+        initialPcm: diskHit,
+        provider: useEL ? 'elevenlabs' : 'google_tts_fallback',
+        isComplete: true,
+        donePromise: Promise.resolve(diskHit)
+      };
+    }
+
     if (this.inflightPcm.has(cacheKey)) {
       this.stats.coalescedHits++;
       const coalescedBuf = await this.inflightPcm.get(cacheKey);
@@ -958,6 +1101,7 @@ class PluggableTtsEngine {
         if (oldest) this.pcmCache.delete(oldest);
       }
       this.pcmCache.set(cacheKey, buf);
+      this.writeDiskCache(cacheKey, buf);
     };
 
     let resolveFirst;
@@ -1116,6 +1260,7 @@ module.exports = {
   sanitizeTextForSpeech,
   splitIntoAudioChunks,
   getChunkProfile,
+  applyPcmEdgeDeclick,
   formatSpokenDate,
   formatSpokenTimeRange,
   formatSpokenCurrency,

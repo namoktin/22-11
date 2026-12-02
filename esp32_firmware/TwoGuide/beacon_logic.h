@@ -103,6 +103,10 @@ class NarrationRound {
     started_ |= 1U << (artifact - 1); return true;
   }
   constexpr void reset() { started_ = 0; }
+  constexpr void rearmMask(uint8_t mask) {
+    if (mask == 0 || (mask & 0x0F) == 0x0F) started_ = 0;
+    else started_ &= static_cast<uint8_t>(~mask);
+  }
   constexpr uint8_t startedMask() const { return started_; }
  private:
   uint8_t allowed_, started_ = 0;

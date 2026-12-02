@@ -1090,11 +1090,60 @@ test('LocalSemanticIndex snapshot cache: saves, loads matching signature, invali
 });
 
 test('PluggableTtsEngine first-byte streaming: resolves before EOF, keeps Int16 alignment, caches full buffer, and falls back safely', async () => {
-  const { PluggableTtsEngine, getChunkProfile } = require('../src/tts/tts_engine');
-  assert.equal(getChunkProfile('vi', true, 'eleven_v3').firstMax, 80);
-  assert.equal(getChunkProfile('vi', true, 'eleven_v3').maxChunk, 440);
-  assert.equal(getChunkProfile('ja', true, 'eleven_v3').firstMax, 42);
-  assert.equal(getChunkProfile('ko', true, 'eleven_v3').firstMax, 55);
+  const { PluggableTtsEngine, getChunkProfile, splitIntoAudioChunks, applyPcmEdgeDeclick } = require('../src/tts/tts_engine');
+  assert.equal(getChunkProfile('vi', true, 'eleven_v3').firstMax, 240);
+  assert.equal(getChunkProfile('vi', true, 'eleven_v3').maxChunk, 480);
+  assert.equal(getChunkProfile('vi', true, 'eleven_v3').singleStreamMax, 520);
+  assert.equal(getChunkProfile('ja', true, 'eleven_v3').firstMax, 120);
+  assert.equal(getChunkProfile('ko', true, 'eleven_v3').firstMax, 160);
+
+  // Chống khựng: câu trả lời chuẩn (<= 520 ký tự) trên ElevenLabs streaming giữ NGUYÊN 1 luồng liên tục (0ms ngắt đoạn)
+  const mediumReply = 'Dạ vâng. Cây bàng trong sân trại giam Hỏa Lò vốn là người bạn tri kỷ và vị cứu tinh của các chiến sĩ cách mạng xưa. Lá bàng dùng để chữa kiết lỵ, còn cành bàng gọt làm quản bút viết tài liệu bí mật.';
+  const elSingle = splitIntoAudioChunks(mediumReply, null, 'vi', { useElevenLabs: true, modelId: 'eleven_v3' });
+  assert.equal(elSingle.length, 1, `ElevenLabs streaming reply <= 520 chars must stay 1 seamless stream, got ${elSingle.length}`);
+
+  // Chống khựng câu dài: câu mở đầu ngắn ("Dạ vâng.") phải được gom cùng câu 2 vào Đoạn 1 (~180-240 ký tự)
+  const longWithShortLead = 'Dạ vâng. ' + 'Cây bàng cổ thụ tại sân trại giam Nhà tù Hỏa Lò là chứng nhân lịch sử quan trọng gắn liền với đời sống của các chiến sĩ cách mạng bị giam giữ. '.repeat(5);
+  const longSplit = splitIntoAudioChunks(longWithShortLead, null, 'vi', { useElevenLabs: true, modelId: 'eleven_v3' });
+  assert.ok(longSplit.length >= 2 && longSplit[0].length >= 120, `First chunk must pack short lead sentence to avoid gap, got len=${longSplit[0].length}`);
+
+  // De-click PCM boundary smoothing: mẫu đầu và mẫu cuối được ramp về 0 tránh tiếng tách/pop
+  const flatPcm = Buffer.alloc(3200);
+  for (let i = 0; i < 1600; i++) flatPcm.writeInt16LE(12000, i * 2);
+  const declicked = applyPcmEdgeDeclick(flatPcm, { fadeInMs: 6, fadeOutMs: 6, sampleRate: 16000 });
+  assert.equal(declicked.readInt16LE(0), 0, 'Leading edge sample must start at 0');
+  assert.equal(declicked.readInt16LE(declicked.length - 2), 0, 'Trailing edge sample must end at 0');
+  assert.equal(declicked.readInt16LE(1600), 12000, 'Middle audio samples must remain untouched');
+
+  // Persistent Disk PCM Cache sống sót qua restart
+  const tmpDiskDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tts-disk-cache-'));
+  try {
+    const engineA = new PluggableTtsEngine({
+      diskCacheDir: tmpDiskDir,
+      env: { TTS_PROVIDER: 'google', ELEVENLABS_API_KEY: '' },
+      decodeMp3ToPcm: async () => Buffer.alloc(1200, 7),
+      trimPcmSilence: (b) => b
+    });
+    engineA.synthesizeGooglePcmFull = async () => ({ pcm: Buffer.alloc(1200, 7), complete: true });
+    const firstBuf = await engineA.synthesizeToPcm('Xin chào di tích Hỏa Lò', 'vi');
+    assert.equal(firstBuf.length, 1200);
+    await new Promise(r => setTimeout(r, 80));
+
+    const engineB = new PluggableTtsEngine({
+      diskCacheDir: tmpDiskDir,
+      env: { TTS_PROVIDER: 'google', ELEVENLABS_API_KEY: '' },
+      decodeMp3ToPcm: async () => Buffer.alloc(400, 1),
+      trimPcmSilence: (b) => b
+    });
+    let synthCalledAfterRestart = 0;
+    engineB.synthesizeGooglePcmFull = async () => { synthCalledAfterRestart++; return { pcm: Buffer.alloc(400, 1), complete: true }; };
+    const cachedAfterRestart = await engineB.synthesizeToPcm('Xin chào di tích Hỏa Lò', 'vi');
+    assert.equal(synthCalledAfterRestart, 0, 'Persistent disk cache must serve without re-synthesizing after restart');
+    assert.equal(cachedAfterRestart.length, 1200);
+    assert.equal(engineB.stats.diskCacheHits, 1);
+  } finally {
+    fs.rmSync(tmpDiskDir, { recursive: true, force: true });
+  }
 
   const streamEngine = new PluggableTtsEngine({
     env: {
@@ -1237,4 +1286,65 @@ test('PluggableTtsEngine first-byte streaming: resolves before EOF, keeps Int16 
     }
   });
   assert.ok(groqComplexCalls >= 1, 'Expected complex comparative query to still use Groq RAG');
+});
+
+test('Merged Beacon Replay Re-arm: natural 6-lang phrases + negation guards + per-device rearmMask', () => {
+  const { detectBeaconReplayRequest, beaconsStore } = require('../server');
+  const beacons = beaconsStore.readSync();
+  const b1 = beacons.find(b => b.code === '001');
+  const b2 = beacons.find(b => b.code === '002');
+
+  // True positives (cụ thể & toàn bộ + đa ngôn ngữ + câu tự nhiên)
+  const specHit = detectBeaconReplayRequest('Tôi muốn nghe lại Trống Đồng, hãy mở lại beacon đi', beacons);
+  assert.ok(specHit && specHit.all === false && specHit.targetBeacons.some(b => b.code === '001'));
+
+  const codeHit = detectBeaconReplayRequest('Mở lại beacon mã 003 cho tôi nhé', beacons);
+  assert.ok(codeHit && codeHit.all === false && codeHit.targetBeacons.some(b => b.code === '003'));
+
+  const naturalBanyanHit = detectBeaconReplayRequest('mở cho tôi nghe ở cây bàng hỏa lò', beacons);
+  assert.ok(naturalBanyanHit && naturalBanyanHit.all === false && naturalBanyanHit.targetBeacons.some(b => b.code === '002'));
+  const shortOpenHit = detectBeaconReplayRequest('mở cho tôi cây bàng', beacons);
+  assert.ok(shortOpenHit && shortOpenHit.all === false && shortOpenHit.targetBeacons.some(b => b.code === '002'));
+
+  const allHit = detectBeaconReplayRequest('Tôi muốn nghe lại khi đi ngang qua lần nữa', beacons);
+  assert.ok(allHit && allHit.all === true);
+
+  assert.ok(detectBeaconReplayRequest('Can you reopen the beacon so I can listen again?', beacons));
+  assert.ok(detectBeaconReplayRequest('open audio guide at banyan tree for me', beacons));
+  assert.ok(detectBeaconReplayRequest('もう一度聞きたいです', beacons));
+
+  // False positive + negation/quote guards (kết hợp từ fast-once2)
+  for (const rejectText of [
+    'Giờ mở cửa Nhà tù Hỏa Lò là mấy giờ?',
+    'Kể tiếp đi',
+    'Kể cho tôi nghe về cây bàng Hỏa Lò',
+    'Nghe nói bảo tàng có cây bàng đúng không?',
+    'Tôi không muốn nghe lại',
+    'Đừng phát lại',
+    'Hôm qua tôi muốn nghe lại',
+    'Ý nghĩa của câu "tôi muốn nghe lại" là gì?',
+    'Tôi muốn nghe lại lịch sử hình thành nhà tù'
+  ]) {
+    assert.equal(detectBeaconReplayRequest(rejectText, beacons), null, `Must reject: ${rejectText}`);
+  }
+
+  // Per-device BleAndDeviceManager rearm isolation + mask
+  const mgr = new BleAndDeviceManager({ calibrationPath: path.join(os.tmpdir(), `cal-rearm-${Date.now()}.json`) });
+  assert.equal(mgr.evaluateBleScan({ deviceId: 'DEV_R1', beacon: b1, rawRssi: -55 }).action, 'TRIGGER');
+  assert.equal(mgr.evaluateBleScan({ deviceId: 'DEV_R1', beacon: b1, rawRssi: -55 }).action, 'SKIP_COOLDOWN');
+  assert.equal(mgr.evaluateBleScan({ deviceId: 'DEV_R2', beacon: b1, rawRssi: -55 }).action, 'TRIGGER');
+  assert.equal(mgr.evaluateBleScan({ deviceId: 'DEV_R2', beacon: b1, rawRssi: -55 }).action, 'SKIP_COOLDOWN');
+
+  const rearm1 = mgr.rearmBeacons('DEV_R1', [b1]);
+  assert.equal(rearm1.all, false);
+  assert.deepEqual(rearm1.codes, ['001']);
+  assert.equal(rearm1.mask, 1);
+  assert.equal(mgr.evaluateBleScan({ deviceId: 'DEV_R1', beacon: b1, rawRssi: -55 }).action, 'TRIGGER');
+  assert.equal(mgr.evaluateBleScan({ deviceId: 'DEV_R2', beacon: b1, rawRssi: -55 }).action, 'SKIP_COOLDOWN');
+
+  const rearm2 = mgr.rearmBeacons('DEV_R1', [b2]);
+  assert.equal(rearm2.mask, 2);
+  const hwReset = mgr.consumePendingHardwareReset('DEV_R1');
+  assert.equal(hwReset?.mask, 2);
+  assert.equal(mgr.consumePendingHardwareReset('DEV_R1'), null);
 });

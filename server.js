@@ -40,7 +40,7 @@ const { wantsNarrationReplay } = require('./src/iot/narration_commands');
 const { ContentCatalog } = require('./src/content/content_manifest');
 const { getGlossaryPromptHint, postPolishForeignTerms, extractForeignExhibitAnchors } = require('./kiemthu/engine/heritage_glossary');
 const { getNativeRegisterInstruction } = require('./kiemthu/engine/multilingual_docent');
-const { PluggableTtsEngine, sanitizeTextForSpeech, splitIntoAudioChunks } = require('./src/tts/tts_engine');
+const { PluggableTtsEngine, sanitizeTextForSpeech, splitIntoAudioChunks, applyPcmEdgeDeclick } = require('./src/tts/tts_engine');
 
 // BẢO VỆ TIẾN TRÌNH CHUẨN PRODUCTION:
 // - Chỉ bỏ qua lỗi ngắt kết nối socket/stream bình thường (EPIPE, ECONNRESET...)
@@ -132,8 +132,8 @@ function extractCleanPcmFromWav(wavBuf) {
   return pcm.slice(trimStart * 2, trimEnd * 2);
 }
 
-// Tạo 120ms nghỉ hơi tự nhiên giữa các câu khi nối thành 1 file .WAV liền mạch
-const NATURAL_BREATH_PCM = Buffer.alloc(16000 * 2 * 0.12); // 3840 bytes (120ms @ 16kHz 16-bit mono)
+// Tạo 65ms nghỉ hơi tự nhiên ngắn gọn giữa các đoạn khi nối thành 1 file .WAV liền mạch (kết hợp de-click 6ms chống giật/tách)
+const NATURAL_BREATH_PCM = Buffer.alloc(Math.floor(16000 * 0.065) * 2); // 2080 bytes (65ms @ 16kHz 16-bit mono)
 
 const PORT = process.env.PORT || 5000;
 const IS_RENDER = Boolean(process.env.RENDER || process.env.KIEMTHU_IN_PROCESS === 'true');
@@ -968,6 +968,8 @@ const ttsEngine = new PluggableTtsEngine({
   httpsAgent: httpsKeepAliveAgent,
   decodeMp3ToPcm: decodeMp3BufferToPcmRam,
   trimPcmSilence: trimRawPcmSilence,
+  diskCacheDir: process.env.NODE_ENV === 'test' ? null : path.join(__dirname, 'data', 'tts_cache'),
+  maxDiskCacheFiles: 200,
   logEvent
 });
 
@@ -1027,16 +1029,106 @@ async function synthesizeCachedBeaconWav(beacon, translatedText, lang) {
 }
 
 /**
- * Đẩy tiếp các Chunks sau (ĐÃ TỔNG HỢP SONG SONG TRONG RAM) vào ĐÚNG 1 LUỒNG STREAMING .WAV DUY NHẤT!
+ * Tạo hàng đợi stream song song cho từng đoạn 2..N:
+ * - Bắt đầu tổng hợp & nhận từng mảnh PCM ngay song song với Đoạn 1.
+ * - Ngay khi Đoạn trước kết thúc, xả toàn bộ mảnh đã đệm và nối thẳng các mảnh còn lại ra luồng HTTP (0ms chờ EOF)!
+ */
+function startQueuedChunkStream(chunkText, lang = 'vi') {
+  const bufferedParts = [];
+  let forwardFn = null;
+  let initialFlushed = false;
+
+  const emitSlice = (slice) => {
+    if (!slice || slice.length === 0) return;
+    if (forwardFn) {
+      forwardFn(slice);
+    } else {
+      bufferedParts.push(slice);
+    }
+  };
+
+  const sessionPromise = ttsEngine.startStreamingFirstChunk(
+    chunkText,
+    lang,
+    SUPPORTED_LANGUAGES,
+    (pcmSlice) => emitSlice(pcmSlice)
+  );
+
+  return {
+    attachAndDrain: async (writeSliceFn) => {
+      const session = await sessionPromise;
+      const head = session?.initialPcm;
+      const firstBatch = [];
+      if (head && head.length > 0) firstBatch.push(head);
+      if (bufferedParts.length > 0) {
+        firstBatch.push(...bufferedParts);
+        bufferedParts.length = 0;
+      }
+
+      let totalBytes = 0;
+      if (session?.isComplete) {
+        const merged = firstBatch.length > 1 ? Buffer.concat(firstBatch) : (firstBatch[0] || Buffer.alloc(0));
+        if (merged.length > 0) {
+          const cleaned = applyPcmEdgeDeclick(trimRawPcmSilence(merged), { fadeInMs: 6, fadeOutMs: 6 });
+          if (cleaned.length > 0) {
+            writeSliceFn(cleaned);
+            totalBytes += cleaned.length;
+          }
+        }
+        return totalBytes;
+      }
+
+      if (firstBatch.length > 0) {
+        const headBuf = applyPcmEdgeDeclick(Buffer.concat(firstBatch), { fadeInMs: 6, fadeOutMs: 0 });
+        if (headBuf.length > 0) {
+          writeSliceFn(headBuf);
+          totalBytes += headBuf.length;
+        }
+      }
+      initialFlushed = true;
+      forwardFn = (slice) => {
+        if (!slice || slice.length === 0) return;
+        writeSliceFn(slice);
+        totalBytes += slice.length;
+      };
+      if (bufferedParts.length > 0) {
+        for (const p of bufferedParts) forwardFn(p);
+        bufferedParts.length = 0;
+      }
+      if (session?.donePromise) {
+        try { await session.donePromise; } catch {}
+      }
+      forwardFn = null;
+      return totalBytes;
+    },
+    isFlushed: () => initialFlushed
+  };
+}
+
+/**
+ * Đẩy tiếp các Chunks sau (ĐÃ TỔNG HỢP/STREAM SONG SONG TRONG RAM) vào ĐÚNG 1 LUỒNG STREAMING .WAV DUY NHẤT!
  * Đồng thời ghi ra 1 file .WAV gộp hoàn chỉnh (reply_<id>.wav) để nghe lại / tua đầy đủ!
  */
-async function processRemainingChunksBackground(chunks, baseName, hostBaseUrl, lang = 'vi', preStartedPromises = null, chunk1DonePromise = null) {
+async function processRemainingChunksBackground(chunks, baseName, hostBaseUrl, lang = 'vi', preStartedQueues = null, chunk1DonePromise = null) {
   const streamObj = activeAudioStreams.get(baseName);
   const mergedFilename = `${baseName}.wav`;
   const mergedPath = path.join(AUDIO_DIR, mergedFilename);
 
-  // Tổng hợp SONG SONG toàn bộ các đoạn 2..N ngay lập tức (nhanh gấp 3-4 lần so với tuần tự!)
-  const promises = preStartedPromises || (chunks.length > 1 ? chunks.slice(1).map(c => fastTextToPcm(c, lang)) : []);
+  const queues = preStartedQueues || (chunks.length > 1 ? chunks.slice(1).map(c => startQueuedChunkStream(c, lang)) : []);
+
+  const pushToStream = (buf) => {
+    if (!buf || buf.length === 0 || !streamObj) return;
+    streamObj.pcmParts.push(buf);
+    for (const clientRes of streamObj.listeners) {
+      try {
+        if (!clientRes.writableEnded && !clientRes.destroyed) {
+          clientRes.write(buf);
+        }
+      } catch (e) {
+        streamObj.listeners.delete(clientRes);
+      }
+    }
+  };
 
   try {
     // Chờ Chunk 1 HTTP stream hoàn tất 100% TRƯỚC khi nối tiếp Đoạn 2..N để bảo toàn thứ tự byte!
@@ -1047,27 +1139,43 @@ async function processRemainingChunksBackground(chunks, baseName, hostBaseUrl, l
     for (let i = 1; i < chunks.length; i++) {
       const chunkText = chunks[i];
       try {
-        let nextPcm = await promises[i - 1];
-        // Lưới an toàn: nếu đoạn dài bị rỗng do lỗi mạng tạm thời, thử tổng hợp lại 1 lần để không mất tiếng giữa chừng!
-        if ((!nextPcm || nextPcm.length === 0) && chunkText && chunkText.trim().length > 0) {
-          console.warn(`⚠ [Single Streaming WAV] Đoạn ${i + 1}/${chunks.length} rỗng, đang thử tổng hợp lại...`);
-          nextPcm = await fastTextToPcm(chunkText, lang);
-        }
-        const chunkOk = Boolean(nextPcm && nextPcm.length > 0);
-        if (chunkOk && streamObj) {
-          const joinedPart = Buffer.concat([NATURAL_BREATH_PCM, nextPcm]);
-          streamObj.pcmParts.push(joinedPart);
-          // Đẩy trực tiếp PCM Đoạn 2..N vào tất cả các luồng HTTP .WAV đang mở (liền mạch 0ms ngắt quãng!)
-          for (const clientRes of streamObj.listeners) {
-            try {
-              if (!clientRes.writableEnded && !clientRes.destroyed) {
-                clientRes.write(joinedPart);
-              }
-            } catch (e) {
-              streamObj.listeners.delete(clientRes);
-            }
+        const entry = queues[i - 1];
+        let writtenBytes = 0;
+        let breathWritten = false;
+        const writeWithBreath = (slice) => {
+          if (!slice || slice.length === 0) return;
+          if (!breathWritten) {
+            breathWritten = true;
+            pushToStream(NATURAL_BREATH_PCM);
           }
-          console.log(`✓ [Single Streaming WAV] Đã nối liền mạch Đoạn ${i + 1}/${chunks.length} (${nextPcm.length}B PCM) vào ${mergedFilename}`);
+          pushToStream(slice);
+        };
+
+        if (entry && typeof entry.attachAndDrain === 'function') {
+          writtenBytes = await entry.attachAndDrain(writeWithBreath);
+        } else {
+          let nextPcm = await entry;
+          if (nextPcm && nextPcm.length > 0) {
+            const smoothed = applyPcmEdgeDeclick(trimRawPcmSilence(nextPcm), { fadeInMs: 6, fadeOutMs: 6 });
+            writeWithBreath(smoothed);
+            writtenBytes = smoothed.length;
+          }
+        }
+
+        // Lưới an toàn: nếu đoạn dài bị rỗng do lỗi mạng tạm thời, thử tổng hợp lại 1 lần để không mất tiếng giữa chừng!
+        if (writtenBytes === 0 && chunkText && chunkText.trim().length > 0) {
+          console.warn(`⚠ [Single Streaming WAV] Đoạn ${i + 1}/${chunks.length} rỗng, đang thử tổng hợp lại...`);
+          const retryPcm = await fastTextToPcm(chunkText, lang);
+          if (retryPcm && retryPcm.length > 0) {
+            const smoothed = applyPcmEdgeDeclick(trimRawPcmSilence(retryPcm), { fadeInMs: 6, fadeOutMs: 6 });
+            writeWithBreath(smoothed);
+            writtenBytes = smoothed.length;
+          }
+        }
+
+        const chunkOk = writtenBytes > 0;
+        if (chunkOk) {
+          console.log(`✓ [Single Streaming WAV] Đã nối liền mạch Đoạn ${i + 1}/${chunks.length} (${writtenBytes}B PCM) vào ${mergedFilename}`);
         } else {
           console.warn(`⚠ [Single Streaming WAV] Đoạn ${i + 1}/${chunks.length} không sinh được âm thanh cho ${mergedFilename}`);
         }
@@ -1145,6 +1253,111 @@ function findMatchingBeaconExhibit(question) {
     }
   }
   return null;
+}
+
+// Nhận diện ý định du khách muốn nghe lại / mở lại beacon (hỗ trợ 6 ngôn ngữ & câu nói tự nhiên, chặn phủ định/trích dẫn/câu hỏi giả định)
+function detectBeaconReplayRequest(question, beacons = []) {
+  const raw = String(question || '').trim();
+  if (!raw) return null;
+  // Chặn câu trích dẫn trực tiếp kiểu: Ý nghĩa của câu "tôi muốn nghe lại" là gì?
+  if (/["“”'`]/.test(raw)) return null;
+  const norm = ' ' + normalizeVnText(raw) + ' ';
+
+  // Chặn phủ định, câu hỏi giả định, kể chuyện quá khứ hoặc chủ đề lịch sử tổng quát
+  const isNegatedOrHypothetical =
+    /\b(khong muon|khong can|dung |khong phat|khong nghe|khong mo|neu toi noi|tai sao khong|hom qua|truoc day|don't|do not|never|why can't|if i say)\b/.test(norm) ||
+    /\b(nghe lai|phat lai)\s+(lich su|cau chuyen|su kien|hinh thanh)\b/.test(norm);
+  if (isNegatedOrHypothetical) return null;
+
+  const musicOrPhoneExclude = /\b(bai hat|nhac|ban nhac|dien thoai|cuoc goi|tin nhan|song|music|phone call|mo cua|gio mo cua|dong cua|opening hours)\b/.test(norm);
+  if (musicOrPhoneExclude && !/\bbeacon\b/.test(norm)) return null;
+
+  const hasExhibitOrBeaconRef = /\b(beacon|tram|thiet bi|cam bien|ma \d{3}|00[1-4]|trong dong|cay bang|dat hong|dai hong chung|bao kiem|o day|khu vuc nay|cho nay)\b/.test(norm);
+  const isViReplay =
+    wantsNarrationReplay(raw, 'vi') ||
+    /\b(mo lai|mo khoa|bat lai|reset|kich hoat lai|khoi phuc)\b.*\b(beacon|tram|thiet bi|cam bien|thuyet minh|phat lai|nghe lai|nghe|phat|ma \d{3}|00[1-4]|tat ca|toan bo|o |tai )/.test(norm) ||
+    /\b(mo|bat)\b\s+(?:lai\s+)?(?:cho\s+(?:toi|minh|em|ban|khach)\s+)?(?:duoc\s+)?\b(nghe|phat|thuyet minh|beacon|am thanh)\b/.test(norm) ||
+    /\b(nghe lai|phat lai|thuyet minh lai)\b/.test(norm) ||
+    /\b(di lai|quay lai|den gan).*\b(phat lai|nghe lai)\b/.test(norm) ||
+    (/\b(mo|bat)\b\s+(?:lai\s+)?(?:cho\s+(?:toi|minh|em|ban|khach)\s+)?(?:o|tai|khu|khu vuc|cho|tram|beacon|ma \d{3}|trong dong|cay bang|dat hong|dai hong chung|bao kiem)/.test(norm) && hasExhibitOrBeaconRef) ||
+    (/\b(cho nghe|bat cho)\b/.test(norm) && hasExhibitOrBeaconRef);
+  const isEnReplay =
+    (/\b(re-?open|open|turn on|re-?arm|reset|unlock|re-?enable|activate)\b.*\b(beacon|listen|hear|audio|narration|guide|00[1-4]|drum|banyan|bell|sword)\b/i.test(raw) && !/\bopen(?:ing)?\s+hours?\b/i.test(raw)) ||
+    /\b(listen|hear|play|replay)\b.*\bagain\b/i.test(raw) ||
+    /\breplay\s+(the\s+)?(beacon|audio|guide|narration|exhibit|artifact)/i.test(raw);
+  const isFrReplay = /(r[ée]ouvrir|r[ée]activer|r[ée]initialiser).*beacon|[ée]couter\s+[àa]\s+nouveau|r[ée][ée]couter|rejouer\s+(l['’]audio|le\s+guide|le\s+beacon)/i.test(raw);
+  const isJaReplay = /(もう一度|もう一回|再度).*(聞|聴|再生)|ビーコン.*(再|開|リセット)/.test(raw);
+  const isKoReplay = /(다시\s*(듣|재생|열)|비콘\s*(다시|재|초기화))/.test(raw);
+  const isZhReplay = /(再听一遍|再聽一遍|重新播放|再播放一次|重新打开.*信标|重置信标)/.test(raw);
+
+  if (!isViReplay && !isEnReplay && !isFrReplay && !isJaReplay && !isKoReplay && !isZhReplay) {
+    return null;
+  }
+
+  const wantsAll = /\b(tat ca|toan bo|het|moi beacon|all beacons|every beacon|all|tous)\b/.test(norm) || /(すべて|모두|全部)/.test(raw);
+  if (wantsAll) {
+    return { targetBeacons: null, all: true };
+  }
+
+  const matchedBeacons = [];
+  for (const b of (beacons || [])) {
+    const code = String(b.code || '').trim();
+    const normArt = normalizeVnText(b.artifact_name || b.name || '');
+    const hints = [];
+    if (code) hints.push(`ma ${code}`, `so ${code}`, `beacon ${code}`, code);
+    if (b.id) hints.push(normalizeVnText(b.id));
+    if (normArt.length >= 4) hints.push(normArt);
+    if (code === '001' || normArt.includes('trong dong')) hints.push('trong dong', 'dong son', 'bronze drum', 'tambour', 'ドンソン', '동선', '铜鼓');
+    if (code === '002' || normArt.includes('cay bang')) hints.push('cay bang', 'banyan', 'banian', 'モモタマナ', '반얀', '榄仁');
+    if (code === '003' || normArt.includes('dat hong')) hints.push('dat hong', 'dai hong chung', 'chuong', 'bronze bell', 'bell', 'cloche', '大洪钟', '대홍종');
+    if (code === '004' || normArt.includes('bao kiem')) hints.push('bao kiem', 'kiem', 'royal sword', 'sword', 'épée', '宝剑', '보검');
+
+    const hit = hints.some(h => h && (norm.includes(' ' + h + ' ') || raw.toLowerCase().includes(h)));
+    if (hit && !matchedBeacons.some(x => x.id === b.id)) {
+      matchedBeacons.push(b);
+    }
+  }
+
+  return matchedBeacons.length > 0
+    ? { targetBeacons: matchedBeacons, all: false }
+    : { targetBeacons: null, all: true };
+}
+
+function buildBeaconReplayReply(rearmInfo, targetBeacons, lang = 'vi', allBeacons = []) {
+  const code = normalizeLangCode(lang) || 'vi';
+  const isSpecific = !rearmInfo.all && Array.isArray(targetBeacons) && targetBeacons.length > 0;
+  const namesWithLocVi = isSpecific
+    ? targetBeacons.map(b => b.location ? `${b.artifact_name} (Mã ${b.code}, tại ${b.location})` : `${b.artifact_name} (Mã ${b.code})`).join(', ')
+    : '';
+  const walkBackLocVi = isSpecific
+    ? targetBeacons.map(b => b.location || b.artifact_name).join(', ')
+    : '';
+  const allListSummary = (allBeacons || [])
+    .map(b => `${b.artifact_name} (${b.location ? `${b.location} - ` : ''}Mã ${b.code})`)
+    .join('; ');
+  const codesList = isSpecific ? targetBeacons.map(b => `MÃ ${b.code}`).join(', ') : '';
+
+  const messages = {
+    vi: isSpecific
+      ? `Dạ vâng, mình đã mở lại beacon cho ${namesWithLocVi} trên thiết bị của bạn rồi ạ. Để nghe lại, bạn vui lòng đi lại đúng điểm ${walkBackLocVi} để thiết bị bắt được sóng beacon và tự động phát lại thuyết minh nhé.`
+      : `Dạ vâng, mình đã mở lại toàn bộ các điểm beacon trên thiết bị của bạn rồi ạ. Để nghe lại, bạn hãy đi quay lại đúng vị trí hiện vật muốn nghe (${allListSummary || 'các điểm trưng bày'}) để thiết bị bắt lại sóng beacon và tự động phát thuyết minh nhé.`,
+    en: isSpecific
+      ? `Certainly. I have reopened the beacon for ${namesWithLocVi} on your device. Please walk back to ${walkBackLocVi} so your device picks up the beacon signal and plays the audio guide again automatically.`
+      : `Certainly. I have reopened all exhibit beacons on your device. Simply walk back to any exhibit spot (${allListSummary || 'the exhibition zones'}) so your device catches the beacon signal and replays the narration automatically.`,
+    fr: isSpecific
+      ? `Bien sûr, j'ai réouvert la balise beacon pour ${namesWithLocVi} sur votre appareil. Veuillez retourner à ${walkBackLocVi} pour que votre appareil capte le signal beacon et relance automatiquement l'audioguide.`
+      : `Bien sûr, j'ai réactivé toutes les balises beacon sur votre appareil. Retournez simplement près de la zone souhaitée pour que votre appareil capte le signal beacon et relance la narration.`,
+    ja: isSpecific
+      ? `かしこまりました。お客様の端末で${targetBeacons.map(b => `${b.artifact_name}（番号${b.code}・${b.location || '展示エリア'}）`).join('、')}のビーコンを再有効化しました。もう一度お聞きになるには、その展示場所までお戻りください。端末がビーコンを受信すると自動で解説が再生されます。`
+      : `かしこまりました。お客様の端末ですべての展示ビーコンを再有効化しました。聞き直したい展示物の場所へお戻りいただくと、端末がビーコンを受信して自動的に音声解説を再生します。`,
+    ko: isSpecific
+      ? `네, 사용 중인 기기에서 ${targetBeacons.map(b => `${b.artifact_name} (코드 ${b.code}, ${b.location || '전시 구역'})`).join(', ')} 비콘을 다시 활성화했습니다. 다시 들으시려면 해당 위치로 이동해 주세요. 기기가 비콘 신호를 수신하면 안내 음성이 자동으로 다시 재생됩니다.`
+      : `네, 사용 중인 기기에서 모든 전시 비콘을 다시 활성화했습니다. 다시 듣고 싶은 전시물 위치로 이동하시면 기기가 비콘 신호를 감지해 안내 음성을 자동으로 다시 재생합니다.`,
+    zh: isSpecific
+      ? `好的，已为您的设备重新开启 ${codesList} 的信标触发功能。请您走回 ${walkBackLocVi} 位置，设备接收到信标信号后就会自动为您重新播放讲解。`
+      : `好的，已为您的设备重新开启全部展品信标。您只需走回对应展品所在区域，设备捕获信标信号后便会自动为您重新播放讲解。`
+  };
+  return messages[code] || messages.vi;
 }
 
 const VI_ALL_DIACRITIC_RE = /[àáảãạăắằẳẵặâấầẩẫậèéẻẽẹêếềểễệìíỉĩịòóỏõọôốồổỗộơớờởỡợùúủũụưứừửữựỳýỷỹỵđ]/i;
@@ -2215,14 +2428,21 @@ const server = http.createServer(async (req, res) => {
                              (Array.isArray(beacons) && beacons[0]) ||
                              SAFE_FALLBACK_BEACON;
 
-      if (!isEmptySpeech && wantsNarrationReplay(questionText, lockedLang)) {
-        // Return a typed local-SD command after STT. No LLM/TTS or audio download.
+      const replayIntent = isEmptySpeech ? null : detectBeaconReplayRequest(questionText, beacons);
+      const silentControlOnly =
+        String(req.headers['x-control-mode'] || parsedUrl.query.control_mode || '').toLowerCase().trim() === 'silent-rearm' ||
+        String(req.headers['x-control-mode'] || parsedUrl.query.control_mode || '').toLowerCase().trim() === 'silent';
+
+      if (replayIntent && silentControlOnly) {
+        const rearmInfo = bleManager.rearmBeacons(deviceId, replayIntent.targetBeacons);
+        const rearmedCodes = rearmInfo.all ? beacons.map(b => b.code) : rearmInfo.codes;
         const response = {
           status: 'success', action: 'REARM_NARRATION', control_version: 1,
-          replay_policy: 'once_per_round', replay_scope: '001_002',
+          replay_policy: 'once_per_round', replay_scope: rearmInfo.all ? '001_002' : rearmedCodes.join('_'),
+          beacon_rearmed: true, rearmed_beacons: rearmedCodes, all_beacons_rearmed: rearmInfo.all, rearm_mask: rearmInfo.mask,
           device_id: deviceId, voice_seq: myVoiceSeq, superseded: false,
           question: questionText, transcribed_question: transcribedText || questionText,
-          reply_text: 'Đã mở lượt nghe mới cho bài 1 và 2. Thiết bị chờ beacon gần nhất; chưa có beacon thì chưa phát.',
+          reply_text: buildBeaconReplayReply(rearmInfo, replayIntent.targetBeacons, lockedLang, beacons),
           ai_source: 'Narration replay command', audio_mode: 'LOCAL_SD_CONTROL',
           locked_language: lockedLang, stt_measurement: sttInfo, timestamp: Date.now()
         };
@@ -2231,6 +2451,9 @@ const server = http.createServer(async (req, res) => {
         serverState.latestVoice = response;
         serverState.isVoiceProcessing = false;
         serverState.lastUpdate = response.timestamp;
+        broadcastSSE('BEACON_REARMED', {
+          device_id: deviceId, all_beacons: rearmInfo.all, rearmed_beacons: rearmedCodes, rearm_mask: rearmInfo.mask, timestamp: response.timestamp
+        });
         broadcastSSE('VOICE_RESPONSE', response);
         broadcastSSE('DEVICE_STATUS', bleManager.getDeviceHealthSnapshot(deviceId));
         res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
@@ -2250,23 +2473,53 @@ const server = http.createServer(async (req, res) => {
         tEndSpeech: tEndSpeech
       });
 
-      // BƯỚC 1: HỎI BỘ NÃO KIEMTHU AI VỚI CHẾ ĐỘ KHÓA NGÔN NGỮ CỨNG + TRÍ NHỚ HỘI THOẠI ĐA LƯỢT
+      // BƯỚC 1: KIỂM TRA YÊU CẦU MỞ LẠI BEACON (CÓ GIỌNG CHỈ ĐƯỜNG + MỞ KHÓA CẢ SERVER LẪN TWOGUIDE SD) HOẶC HỎI KIEMTHU AI
       const tAiStart = Date.now();
-      const kiemthuResult = isEmptySpeech
-        ? {
-            reply: getEmptySpeechReply(lockedLang),
-            intent: 'CLARIFICATION',
-            source: 'STT Silence / Noise Guard',
-            latencyMs: 1
-          }
-        : await queryKiemThuAI(questionText, currentArtifact, reqSessionId, lockedLang);
+      let beaconRearmResult = null;
+      let kiemthuResult;
+      if (isEmptySpeech) {
+        kiemthuResult = {
+          reply: getEmptySpeechReply(lockedLang),
+          intent: 'CLARIFICATION',
+          source: 'STT Silence / Noise Guard',
+          latencyMs: 1
+        };
+      } else if (replayIntent) {
+        const rearmInfo = bleManager.rearmBeacons(deviceId, replayIntent.targetBeacons);
+        const rearmedCodes = rearmInfo.all ? beacons.map(b => b.code) : rearmInfo.codes;
+        beaconRearmResult = {
+          rearmed: true,
+          all_beacons: rearmInfo.all,
+          rearmed_beacons: rearmedCodes,
+          rearm_mask: rearmInfo.mask,
+          replay_scope: rearmInfo.all ? '001_002' : rearmedCodes.join('_'),
+          device_id: deviceId
+        };
+        const replayReplyText = buildBeaconReplayReply(rearmInfo, replayIntent.targetBeacons, lockedLang, beacons);
+        kiemthuResult = {
+          reply: replayReplyText,
+          intent: 'BEACON_REARM_REPLAY',
+          source: 'BLE Beacon Replay Controller',
+          latencyMs: Math.max(1, Date.now() - tAiStart)
+        };
+        broadcastSSE('BEACON_REARMED', {
+          device_id: deviceId,
+          all_beacons: rearmInfo.all,
+          rearmed_beacons: rearmedCodes,
+          rearm_mask: rearmInfo.mask,
+          timestamp: Date.now()
+        });
+        console.log(`🔓 [Beacon Replay] Thiết bị ${deviceId} đã mở lại beacon: ${rearmInfo.all ? 'TẤT CẢ' : rearmedCodes.join(', ')} (mask=${rearmInfo.mask})`);
+      } else {
+        kiemthuResult = await queryKiemThuAI(questionText, currentArtifact, reqSessionId, lockedLang);
+      }
       const tAiDone = Date.now();
 
       const fullReply = kiemthuResult.reply;
       const chunks = splitIntoAudioChunks(fullReply, null, lockedLang, { useElevenLabs: ttsEngine.isElevenLabsActive(), modelId: ttsEngine.elevenLabsModel });
       const baseName = `reply_${Date.now()}`;
 
-      // BƯỚC 2: STREAMING SIÊU TỐC TỪ BYTE ÂM THANH ĐẦU TIÊN TRONG RAM + BẮN SONG SONG CÁC ĐOẠN SAU!
+      // BƯỚC 2: STREAMING SIÊU TỐC TỪ BYTE ÂM THANH ĐẦU TIÊN TRONG RAM + STREAM SONG SONG CÁC ĐOẠN SAU!
       const tChunk1Start = Date.now();
       let streamObj = null;
       const earlyChunk1Parts = [];
@@ -2293,8 +2546,8 @@ const server = http.createServer(async (req, res) => {
           }
         }
       );
-      const remainingPcmPromises = chunks.length > 1
-        ? chunks.slice(1).map(c => fastTextToPcm(c, lockedLang))
+      const remainingPcmQueues = chunks.length > 1
+        ? chunks.slice(1).map(c => startQueuedChunkStream(c, lockedLang))
         : [];
       const streamSession = await chunk1StreamPromise;
       const rawPcm1 = streamSession.initialPcm;
@@ -2306,8 +2559,8 @@ const server = http.createServer(async (req, res) => {
       const initialParts = earlyChunk1Parts.length > 0 ? [pcm1, ...earlyChunk1Parts] : [pcm1];
 
       if (chunks.length === 1 && streamSession.isComplete) {
-        // Chỉ có 1 đoạn & đã hoàn tất (cache hit hoặc non-stream) -> ghi thẳng file chuẩn luôn
-        const singlePcm = Buffer.concat(initialParts);
+        // Chỉ có 1 đoạn & đã hoàn tất (cache hit hoặc non-stream) -> làm mượt ranh giới & ghi thẳng file chuẩn luôn
+        const singlePcm = applyPcmEdgeDeclick(Buffer.concat(initialParts), { fadeInMs: 4, fadeOutMs: 6 });
         const singleWav = Buffer.concat([buildWavHeader(singlePcm.length), singlePcm]);
         fs.writeFileSync(mergedPath, singleWav);
       } else {
@@ -2341,6 +2594,15 @@ const server = http.createServer(async (req, res) => {
       const voiceResponse = {
         status: 'success',
         action: 'PLAY_VOICE_REPLY',
+        beacon_rearmed: Boolean(beaconRearmResult),
+        rearmed_beacons: beaconRearmResult ? beaconRearmResult.rearmed_beacons : [],
+        all_beacons_rearmed: beaconRearmResult ? beaconRearmResult.all_beacons : false,
+        ...(beaconRearmResult ? {
+          control_version: 1,
+          replay_policy: 'once_per_round',
+          replay_scope: beaconRearmResult.replay_scope,
+          rearm_mask: beaconRearmResult.rearm_mask
+        } : {}),
         current_artifact: currentArtifact.artifact_name,
         code: currentArtifact.code,
         input_mode: inputAudioFile ? 'ESP32_WAV_RECORDING' : 'JSON_TEXT',
@@ -2399,7 +2661,7 @@ const server = http.createServer(async (req, res) => {
       // BƯỚC 3: ĐẨY NỐT ĐUÔI CHUNK 1 (NẾU ĐANG STREAM) + CÁC ĐOẠN TIẾP THEO LÊN CHÍNH LUỒNG .WAV DUY NHẤT!
       if (streamObj) {
         if (!isSuperseded) {
-          processRemainingChunksBackground(chunks, baseName, hostBaseUrl, lockedLang, remainingPcmPromises, streamSession.donePromise);
+          processRemainingChunksBackground(chunks, baseName, hostBaseUrl, lockedLang, remainingPcmQueues, streamSession.donePromise);
         } else {
           // Nếu câu này đã bị câu mới hơn vượt mặt (superseded), lập tức dọn dẹp RAM để chống memory leak!
           chunk1Superseded = true;
@@ -2661,9 +2923,15 @@ const server = http.createServer(async (req, res) => {
       }
       const contentStatus = contentCatalog.compareSd(loadBeacons(), data.content_versions || []);
       const health = bleManager.recordHeartbeat(devId, { ...data, content_status: contentStatus });
+      const hwReset = bleManager.consumePendingHardwareReset(devId);
       broadcastSSE('DEVICE_STATUS', health);
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-      return res.end(JSON.stringify({ success: true, device: health }));
+      return res.end(JSON.stringify({
+        success: true,
+        device: health,
+        rearm_beacons: Boolean(hwReset),
+        rearm_info: hwReset || null
+      }));
     } catch (err) {
       return safeErrorResponse(res, err.statusCode || 400, 'Invalid heartbeat payload', err);
     }
@@ -2889,6 +3157,8 @@ module.exports = {
   isTextInLanguage,
   translateTextStrict,
   normalizeForeignQueryForLookup,
+  detectBeaconReplayRequest,
+  buildBeaconReplayReply,
   ttsEngine,
   contentCatalog
 };

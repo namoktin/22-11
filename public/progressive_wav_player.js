@@ -7,6 +7,7 @@
   let activeRunId = 0;
   let activeAbortController = null;
   let activeSources = new Set();
+  let activeGainNode = null;
   let autoUnlockBound = false;
 
   function ensureAudioContext() {
@@ -46,11 +47,35 @@
       try { activeAbortController.abort(); } catch {}
       activeAbortController = null;
     }
-    for (const src of activeSources) {
+    const oldSources = Array.from(activeSources);
+    activeSources.clear();
+    const oldGain = activeGainNode;
+    activeGainNode = null;
+
+    if (oldGain && sharedAudioCtx && sharedAudioCtx.state === 'running' && oldSources.length > 0) {
+      try {
+        const now = sharedAudioCtx.currentTime;
+        oldGain.gain.cancelScheduledValues(now);
+        oldGain.gain.setValueAtTime(oldGain.gain.value, now);
+        oldGain.gain.linearRampToValueAtTime(0.0001, now + 0.02);
+        setTimeout(() => {
+          for (const src of oldSources) {
+            try { src.onended = null; src.stop(0); } catch {}
+            try { src.disconnect(); } catch {}
+          }
+          try { oldGain.disconnect(); } catch {}
+        }, 28);
+        return;
+      } catch {}
+    }
+
+    for (const src of oldSources) {
       try { src.onended = null; src.stop(0); } catch {}
       try { src.disconnect(); } catch {}
     }
-    activeSources.clear();
+    if (oldGain) {
+      try { oldGain.disconnect(); } catch {}
+    }
   }
 
   function toSameOriginUrl(rawUrl) {
@@ -164,18 +189,25 @@
         throw new Error(`HTTP ${res.status}`);
       }
 
+      const runGain = ctx.createGain();
+      runGain.gain.setValueAtTime(1.0, ctx.currentTime);
+      runGain.connect(ctx.destination);
+      activeGainNode = runGain;
+
       const reader = res.body.getReader();
       let headerInfo = null;
       let headerAccum = new Uint8Array(0);
       let pcmPending = new Uint8Array(0);
-      let nextPlayTime = ctx.currentTime + 0.02;
+      // 40ms jitter cushion ban đầu: gần như tức thì nhưng chống vấp khi gói mạng rung nhẹ
+      let nextPlayTime = ctx.currentTime + 0.04;
       let firedFirstAudio = false;
       let streamDone = false;
 
       const schedulePcmBlock = (pcmBytes, forceFlush = false) => {
         if (myRunId !== activeRunId || !headerInfo) return;
         const blockAlign = Math.max(2, headerInfo.channels * (headerInfo.bitsPerSample / 8));
-        const minBatch = firedFirstAudio ? 2048 : 1024;
+        // Lô đầu 2048B (~64ms) để nổ tiếng siêu nhanh; các lô kế gom 8192B (~256ms) để mượt và giảm tối đa chuyển node
+        const minBatch = firedFirstAudio ? 8192 : 2048;
         if (!forceFlush && pcmBytes.length < minBatch) return false;
 
         const usableBytes = pcmBytes.length - (pcmBytes.length % blockAlign);
@@ -191,19 +223,29 @@
         const audioBuf = ctx.createBuffer(headerInfo.channels, frameCount, headerInfo.sampleRate);
         const view = new DataView(slice.buffer, slice.byteOffset, slice.byteLength);
 
+        const safeMinStart = ctx.currentTime + 0.012;
+        const recoveredFromUnderrun = firedFirstAudio && nextPlayTime < safeMinStart;
+        const fadeFrames = (!firedFirstAudio || recoveredFromUnderrun)
+          ? Math.min(Math.floor(headerInfo.sampleRate * 0.005), Math.floor(frameCount / 2))
+          : 0;
+
         if (headerInfo.bitsPerSample === 16) {
           for (let ch = 0; ch < headerInfo.channels; ch++) {
             const chData = audioBuf.getChannelData(ch);
             for (let f = 0; f < frameCount; f++) {
               const sampleOff = (f * headerInfo.channels + ch) * 2;
-              chData[f] = view.getInt16(sampleOff, true) / 32768.0;
+              let val = view.getInt16(sampleOff, true) / 32768.0;
+              if (fadeFrames > 0 && f < fadeFrames) {
+                val *= f / fadeFrames;
+              }
+              chData[f] = val;
             }
           }
         }
 
         const src = ctx.createBufferSource();
         src.buffer = audioBuf;
-        src.connect(ctx.destination);
+        src.connect(runGain);
         activeSources.add(src);
 
         src.onended = () => {
@@ -214,8 +256,10 @@
           }
         };
 
-        const safeMinStart = ctx.currentTime + 0.015;
-        if (nextPlayTime < safeMinStart) {
+        if (recoveredFromUnderrun) {
+          // Bù 55ms đệm khi mạng chập chờn để tránh vấp liên hoàn ở các gói kế tiếp
+          nextPlayTime = ctx.currentTime + 0.055;
+        } else if (nextPlayTime < safeMinStart) {
           nextPlayTime = safeMinStart;
         }
         src.start(nextPlayTime);

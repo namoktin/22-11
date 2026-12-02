@@ -29,10 +29,10 @@ function readState() {
     }).on('error', reject);
   });
 }
-function post(body, contentType, device) {
+function post(body, contentType, device, extraHeaders = {}) {
   return new Promise((resolve, reject) => {
     const req = http.request({ hostname: '127.0.0.1', port, path: '/api/hub/ask?code=001&lang=vi', method: 'POST',
-      headers: { 'Content-Type': contentType, 'Content-Length': body.length, 'X-Device-Id': device } }, res => {
+      headers: { 'Content-Type': contentType, 'Content-Length': body.length, 'X-Device-Id': device, ...extraHeaders } }, res => {
       const parts = [];
       res.on('data', part => parts.push(part));
       res.on('end', () => resolve({ status: res.statusCode, data: JSON.parse(Buffer.concat(parts).toString()) }));
@@ -56,29 +56,44 @@ test.after(async () => {
   global.fetch = realFetch; ttsEngine.synthesizeGooglePcmFull = originalPcm;
   await new Promise(resolve => server.close(resolve));
 });
-test('Raw WAV -> STT -> replay command, with no TTS/audio and no beacon side effect', async () => {
+test('Raw WAV -> STT -> default replay speaks walk-back guidance AND sends TwoGuide rearm_mask with no beacon side effect', async () => {
   const beforeBeacon = (await readState()).latestBeacon;
   const response = await post(recordedWav(), 'audio/wav', 'ROUND_RAW_A');
   assert.equal(response.status, 200);
-  assert.equal(response.data.action, 'REARM_NARRATION');
+  assert.equal(response.data.action, 'PLAY_VOICE_REPLY');
+  assert.equal(response.data.beacon_rearmed, true);
   assert.equal(response.data.control_version, 1);
   assert.equal(response.data.device_id, 'ROUND_RAW_A');
   assert.equal(response.data.replay_scope, '001_002');
   assert.equal(response.data.replay_policy, 'once_per_round');
+  assert.equal(response.data.rearm_mask, 15);
   assert.equal(response.data.transcribed_question, 'Tôi muốn nghe lại');
-  assert.equal(response.data.audio_wav_url, undefined);
-  assert.equal(sttCalls, 1); assert.equal(ttsCalls, 0);
+  assert.ok(response.data.audio_wav_url, 'Default mode speaks walk-back guidance WAV');
+  assert.equal(sttCalls, 1); assert.ok(ttsCalls >= 1);
   assert.deepEqual((await readState()).latestBeacon, beforeBeacon, 'device must wait for its own fresh BLE observation');
+});
+test('Silent control mode (X-Control-Mode: silent-rearm) returns REARM_NARRATION with zero TTS calls', async () => {
+  const beforeTts = ttsCalls;
+  const body = Buffer.from(JSON.stringify({ voice_text: 'Mở cho tôi nghe ở cây bàng hỏa lò', language: 'vi' }));
+  const response = await post(body, 'application/json', 'ROUND_SILENT_CTRL', { 'X-Control-Mode': 'silent-rearm' });
+  assert.equal(response.status, 200);
+  assert.equal(response.data.action, 'REARM_NARRATION');
+  assert.equal(response.data.control_version, 1);
+  assert.equal(response.data.device_id, 'ROUND_SILENT_CTRL');
+  assert.equal(response.data.beacon_rearmed, true);
+  assert.equal(response.data.rearm_mask, 2);
+  assert.equal(response.data.audio_wav_url, undefined);
+  assert.equal(ttsCalls, beforeTts, 'Silent control mode must not invoke TTS');
 });
 test('Replay command is scoped to the requester; registered unauthorized device is rejected', async () => {
   const body = Buffer.from(JSON.stringify({ voice_text: 'Cho tôi nghe lại', language: 'vi' }));
   const response = await post(body, 'application/json', 'ROUND_JSON_B');
-  assert.equal(response.data.action, 'REARM_NARRATION');
+  assert.equal(response.data.beacon_rearmed, true);
   assert.equal(response.data.device_id, 'ROUND_JSON_B');
   deviceAuth.state.keys.ROUND_DENIED = { status: 'active', tokenHash: deviceAuth.hashToken('mock-round-token') };
   try {
     const denied = await post(body, 'application/json', 'ROUND_DENIED');
-    assert.equal(denied.status, 401); assert.notEqual(denied.data.action, 'REARM_NARRATION');
+    assert.equal(denied.status, 401); assert.notEqual(denied.data.beacon_rearmed, true);
   } finally { delete deviceAuth.state.keys.ROUND_DENIED; }
 });
 test('Silent WAV never resets the round or sends a replay command', async () => {
@@ -86,5 +101,6 @@ test('Silent WAV never resets the round or sends a replay command', async () => 
   const response = await post(recordedWav(true), 'audio/wav', 'ROUND_SILENT');
   assert.equal(response.status, 200);
   assert.equal(response.data.action, 'PLAY_VOICE_REPLY');
+  assert.equal(response.data.beacon_rearmed, false);
   assert.equal(sttCalls, beforeStt);
 });

@@ -324,6 +324,13 @@ void captureAndSendMicWav() {
       String payload = http.getString();
       DynamicJsonDocument docIn(3072);
       if (deserializeJson(docIn, payload) == DeserializationError::Ok) {
+        if (docIn["beacon_rearmed"] | false) {
+          activeBeaconIdx = -1;
+          candidateIdx = -1;
+          candidateHits = 0;
+          for (int i = 0; i < MAX_BEACONS; i++) lastTriggerByIdx[i] = 0;
+          Serial.println("🔓 [BLE] AI da mo khoa lai beacon cho thiet bi - san sang phat lai khi di gan!");
+        }
         const char* wavUrl = docIn["audio_wav_url"] | "";
         if (strlen(wavUrl) > 0) {
           Serial.printf("🔊 [Single Streaming WAV] %s\n", wavUrl);
@@ -442,7 +449,18 @@ void sendHeartbeat() {
   }
   String body;
   serializeJson(docOut, body);
-  http.POST(body);
+  int code = http.POST(body);
+  if (code == HTTP_CODE_OK) {
+    String payload = http.getString();
+    DynamicJsonDocument docIn(1024);
+    if (deserializeJson(docIn, payload) == DeserializationError::Ok && (docIn["rearm_beacons"] | false)) {
+      activeBeaconIdx = -1;
+      candidateIdx = -1;
+      candidateHits = 0;
+      for (int i = 0; i < MAX_BEACONS; i++) lastTriggerByIdx[i] = 0;
+      Serial.println("🔓 [BLE] Heartbeat nhan lenh mo khoa lai beacon!");
+    }
+  }
   http.end();
 }
 

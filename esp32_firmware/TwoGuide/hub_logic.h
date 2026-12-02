@@ -16,7 +16,12 @@ constexpr bool validReplayCommand(const char* status, const char* action,
     const char* scope, int version) {
   return version == 1 && sameText(status, "success") &&
     sameText(action, "REARM_NARRATION") && sameText(device, expectedDevice) &&
-    sameText(policy, "once_per_round") && sameText(scope, "001_002");
+    sameText(policy, "once_per_round") && scope && scope[0] != '\0';
+}
+constexpr bool validVoiceReplayRearm(const char* status, const char* action,
+    const char* device, const char* expectedDevice, bool beaconRearmed, int version) {
+  return beaconRearmed && version == 1 && sameText(status, "success") &&
+    sameText(action, "PLAY_VOICE_REPLY") && sameText(device, expectedDevice);
 }
 
 enum class WifiRetryAction { None, Reconnect, Disconnect };

@@ -250,6 +250,9 @@ static twoguide::BeaconHandover g_handover({
 });
 static twoguide::NarrationRound g_narrationRound;
 static bool g_narrationReplayPending = false;
+static uint8_t g_narrationRearmMask = 0x0F;
+static volatile bool g_hubHeartbeatRearmPending = false;
+static volatile uint8_t g_hubHeartbeatRearmMask = 0x0F;
 
 // BLE state (Core 0 scanner + Core 1 snapshot)
 static ble_tracker_t        g_bleTrackers[BLE_MAX_TRACKED_DEVICES];
@@ -1111,15 +1114,16 @@ static bool player_start_file(const char* rawPath) {
   return player_activate_prepared();
 }
 
-static void narration_begin_round(void) {
-  player_stop(); // Discard the paused old narration; never resume it without a beacon.
-  g_narrationRound.reset();
+static void narration_begin_round(uint8_t rearmMask = 0x0F) {
+  player_stop(); // Discard the paused old narration; never resume it without a fresh beacon.
+  g_narrationRound.rearmMask(rearmMask);
   g_handover.reset();
   taskENTER_CRITICAL(&g_bleMux);
   memset(g_bleCooldownHistory, 0, sizeof(g_bleCooldownHistory));
   taskEXIT_CRITICAL(&g_bleMux);
   ble_restart_evidence();
-  Serial.println("[ROUND] New round for 001/002. Waiting for fresh nearest beacon; no beacon = no playback.");
+  Serial.printf("[ROUND] Rearmed narration mask=0x%02X (started_mask=%u). Waiting for fresh nearest beacon.\n",
+                (unsigned)rearmMask, (unsigned)g_narrationRound.startedMask());
 }
 
 static bool player_request_switch(const char* rawPath, int32_t beaconNum) {
@@ -1521,13 +1525,24 @@ static bool spk_play_wav_core_44100(const uint8_t* wavBuf, size_t fixedLen,
         } else if (!streamDone) {
           wav_stream_query_avail(info, fixedLen, rxCtx, bpf, &curInFrames, &streamDone);
           uint32_t waitMoreMs = millis();
-          while (inIdx >= curInFrames && !streamDone && !g_aiStopRequested) {
+          bool silencedDma = false;
+          // Neu bi thieu du lieu giua luong: day silence ra DMA (tranh re/lap tieng cu) va dem ~100ms truoc khi noi tiep!
+          const uint32_t rebufFrames = (info.sampleRate / 10U) > 0U ? (info.sampleRate / 10U) : 1600U;
+          while (((silencedDma ? (curInFrames < inIdx + rebufFrames) : (inIdx >= curInFrames))) &&
+                 !streamDone && !g_aiStopRequested) {
             if ((millis() - waitMoreMs) > 12000UL || (rxCtx != nullptr && rxCtx->abortRequested)) break;
+            if (!silencedDma && (millis() - waitMoreMs) >= 12UL) {
+              spk_flush_silence();
+              silencedDma = true;
+            }
             delay(2);
             cli_poll_serial();
             wav_stream_query_avail(info, fixedLen, rxCtx, bpf, &curInFrames, &streamDone);
           }
           if (inIdx < curInFrames) {
+            if (silencedDma) {
+              fadeIdx = 0U; // Smooth 6ms fade-in sau khi phuc hoi underrun -> khong bi tieng tach!
+            }
             decode_pcm_sample_frame(pcmPtr + (inIdx * bpf), info.bitsPerSample, info.numChannels, &nextL, &nextR);
             inIdx++;
           } else {
@@ -2065,7 +2080,12 @@ static void hub_status_task(void*) {
       body += ",\"replay_policy\":\"once_per_round\",\"narration_started_mask\":";
       body += snapshot.narrationStartedMask;
       body += ",\"free_heap\":"; body += ESP.getFreeHeap();
-      body += ",\"last_error\":\""; body += snapshot.error;
+      body += ",\"last_error\":\"";
+      for (const char* p = snapshot.error; *p != '\0'; ++p) {
+        if (*p == '"' || *p == '\\') body += '\\';
+        else if ((uint8_t)*p < 0x20) continue;
+        body += *p;
+      }
       body += "\",\"content_versions\":[";
       for (uint8_t i = 0; i < snapshot.contentCount; ++i) {
         const auto& entry = snapshot.content[i];
@@ -2086,6 +2106,19 @@ static void hub_status_task(void*) {
         http.addHeader("X-Device-Id", DEVICE_HUB_ID);
         if (strlen(DEVICE_AUTH_TOKEN)) http.addHeader("X-Device-Token", DEVICE_AUTH_TOKEN);
         status = http.POST(body);
+        if (status == 200) {
+          String resp = http.getString();
+          if (resp.indexOf("\"rearm_beacons\":true") >= 0) {
+            uint8_t mask = 0x0F;
+            int mPos = resp.indexOf("\"mask\":");
+            if (mPos >= 0) {
+              long parsed = strtol(resp.c_str() + mPos + 7, nullptr, 10);
+              if (parsed > 0 && parsed <= 0x0F) mask = (uint8_t)parsed;
+            }
+            g_hubHeartbeatRearmMask = mask;
+            g_hubHeartbeatRearmPending = true;
+          }
+        }
         http.end();
       }
       if (status != g_hubLastHttp) Serial.printf("[HUB] Heartbeat HTTP=%d\n", status);
@@ -2721,6 +2754,35 @@ static int32_t json_find_int_field(const char* json, size_t jsonLen, const char*
   return defaultVal;
 }
 
+static bool json_find_bool_field(const char* json, size_t jsonLen, const char* targetKey, bool defaultVal) {
+  if (json == nullptr || targetKey == nullptr) return defaultVal;
+  size_t i = 0U;
+  while (i < jsonLen) {
+    if (json[i] != '"') { i++; continue; }
+    size_t keyEnd = i;
+    String keyStr;
+    if (!json_read_quoted_token(json, jsonLen, i, &keyEnd, &keyStr, 64U)) break;
+    size_t j = keyEnd + 1U;
+    while (j < jsonLen && (json[j] == ' ' || json[j] == '\t' || json[j] == '\r' || json[j] == '\n')) j++;
+    if (j < jsonLen && json[j] == ':') {
+      j++;
+      while (j < jsonLen && (json[j] == ' ' || json[j] == '\t' || json[j] == '\r' || json[j] == '\n')) j++;
+      if (j < jsonLen && json[j] == '"') {
+        size_t valEnd = j;
+        if (!json_read_quoted_token(json, jsonLen, j, &valEnd, nullptr, 0U)) break;
+        i = valEnd + 1U;
+        continue;
+      }
+      if (keyStr.length() < 64U && keyStr.equals(targetKey)) {
+        if (j + 4U <= jsonLen && memcmp(json + j, "true", 4U) == 0) return true;
+        if (j + 5U <= jsonLen && memcmp(json + j, "false", 5U) == 0) return false;
+      }
+    }
+    i = keyEnd + 1U;
+  }
+  return defaultVal;
+}
+
 static void voice_dump_json_summary(const char* json, size_t jsonLen) {
   Serial.println("[AI-JSON] Phan hoi JSON tu server:");
   size_t i = 0U;
@@ -3204,7 +3266,7 @@ static bool voice_http_get_on_client(WiFiClient& cli, const String& host, uint16
                            wav_parse_header_buffer_ex(dlBuf, curBytes, &info, false));
 
         if (isValidWav && !rxCtx->abortRequested) {
-          size_t preBufTarget = (size_t)info.dataOffset + 16384U;
+          size_t preBufTarget = (size_t)info.dataOffset + 10240U;
           while ((millis() - waitMs) < 15000UL && !curDone && curBytes < preBufTarget) {
             cli_poll_serial();
             if (g_aiStopRequested) {
@@ -3992,21 +4054,35 @@ __attribute__((noinline)) static bool voice_read_response_and_play(WiFiClientSec
   if (voice_is_json_response(aiAudio, aiAudioSize, contentType)) {
     voice_dump_json_summary((const char*)aiAudio, aiAudioSize);
 
-    String action;
+    String action, statusValue, device;
     json_find_string_span((const char*)aiAudio, aiAudioSize, "action", nullptr, nullptr, &action);
+    json_find_string_span((const char*)aiAudio, aiAudioSize, "status", nullptr, nullptr, &statusValue);
+    json_find_string_span((const char*)aiAudio, aiAudioSize, "device_id", nullptr, nullptr, &device);
+    const int32_t ctrlVersion = json_find_int_field((const char*)aiAudio, aiAudioSize, "control_version", 0);
+    const int32_t maskVal = json_find_int_field((const char*)aiAudio, aiAudioSize, "rearm_mask", 0x0F);
+    const uint8_t rearmMask = (maskVal > 0 && maskVal <= 0x0F) ? (uint8_t)maskVal : 0x0F;
+
     if (action == "REARM_NARRATION") {
-      String statusValue, device, policy, scope;
-      json_find_string_span((const char*)aiAudio, aiAudioSize, "status", nullptr, nullptr, &statusValue);
-      json_find_string_span((const char*)aiAudio, aiAudioSize, "device_id", nullptr, nullptr, &device);
+      String policy, scope;
       json_find_string_span((const char*)aiAudio, aiAudioSize, "replay_policy", nullptr, nullptr, &policy);
       json_find_string_span((const char*)aiAudio, aiAudioSize, "replay_scope", nullptr, nullptr, &scope);
       const bool valid = twoguide::validReplayCommand(statusValue.c_str(), action.c_str(), device.c_str(),
-        DEVICE_HUB_ID, policy.c_str(), scope.c_str(),
-        json_find_int_field((const char*)aiAudio, aiAudioSize, "control_version", 0));
+        DEVICE_HUB_ID, policy.c_str(), scope.c_str(), ctrlVersion);
       free(aiAudio);
       if (!valid) { Serial.println("[ROUND] Invalid/foreign replay command ignored."); return false; }
+      g_narrationRearmMask = rearmMask;
       g_narrationReplayPending = true;
       return true; // Apply after releasing the voice session and TLS transport.
+    }
+
+    // Ho tro mo khoa beacon kem giong AI chi duong (PLAY_VOICE_REPLY + beacon_rearmed: true):
+    // Phat het cau huong dan du khach di lai diem truoc, sau do moi ap dung mo khoa dung mask!
+    const bool beaconRearmed = json_find_bool_field((const char*)aiAudio, aiAudioSize, "beacon_rearmed", false);
+    if (twoguide::validVoiceReplayRearm(statusValue.c_str(), action.c_str(), device.c_str(),
+                                        DEVICE_HUB_ID, beaconRearmed, ctrlVersion)) {
+      g_narrationRearmMask = rearmMask;
+      g_narrationReplayPending = true;
+      Serial.printf("[ROUND] Voice AI rearm queued (mask=0x%02X); playing guidance audio first.\n", (unsigned)rearmMask);
     }
 
     voice_url_list_t* urlList = voice_alloc_url_list();
@@ -4176,7 +4252,8 @@ struct VoiceSessionGuard {
   ~VoiceSessionGuard() {
     if (g_narrationReplayPending) {
       g_narrationReplayPending = false;
-      narration_begin_round();
+      narration_begin_round(g_narrationRearmMask);
+      g_narrationRearmMask = 0x0F;
     } else if (paused == AUDIO_STATE_PLAYING_WAV && g_playFile && g_audioState == AUDIO_STATE_IDLE) {
       g_audioState = AUDIO_STATE_PLAYING_WAV;
       g_playFadeFrameIdx = 0;
@@ -5214,6 +5291,11 @@ void setup(void) {
 void loop(void) {
   const twoguide::SwitchEvent event = mic_switch_poll();
   if (event == twoguide::SwitchEvent::Start) voice_record_and_ask_ai();
+  if (g_hubHeartbeatRearmPending && !g_isUploadingAudio) {
+    uint8_t mask = g_hubHeartbeatRearmMask;
+    g_hubHeartbeatRearmPending = false;
+    narration_begin_round(mask);
+  }
   cli_poll_serial();
   ble_poll_core1_updates();
   if (g_audioState == AUDIO_STATE_PLAYING_WAV) player_step();
