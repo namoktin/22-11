@@ -1348,3 +1348,32 @@ test('Merged Beacon Replay Re-arm: natural 6-lang phrases + negation guards + pe
   assert.equal(hwReset?.mask, 2);
   assert.equal(mgr.consumePendingHardwareReset('DEV_R1'), null);
 });
+
+test('ProgressiveWavPlayer fallback calls onEnded once on both ended and error without locking follow-up playback', async () => {
+  const { playStream } = require('../public/progressive_wav_player');
+  let endedCount = 0;
+  const fakeAudio = {
+    paused: false,
+    src: '',
+    pause() { this.paused = true; },
+    play() { return Promise.resolve(); }
+  };
+  const res = await playStream('/audio-stream/reply_1.wav', {
+    audioElement: fakeAudio,
+    onEnded: () => { endedCount++; }
+  });
+  assert.equal(res.mode, 'html_audio_fallback');
+  assert.equal(fakeAudio.src, '/audio-stream/reply_1.wav');
+  fakeAudio.onended();
+  fakeAudio.onerror();
+  assert.equal(endedCount, 1, 'onEnded must fire exactly once even if error and ended both fire');
+
+  let secondEnded = 0;
+  const res2 = await playStream('/audio-stream/reply_2.wav', {
+    audioElement: fakeAudio,
+    onEnded: () => { secondEnded++; }
+  });
+  assert.equal(res2.mode, 'html_audio_fallback');
+  fakeAudio.onerror();
+  assert.equal(secondEnded, 1, 'onEnded must fire when fallback audio errors so next turn is never blocked');
+});

@@ -3061,12 +3061,21 @@ static bool voice_http_fetch_on_client(WiFiClient& cli, const String& host, uint
 }
 
 static bool wav_rx_read_line_abortable(WiFiClient& cli, wav_stream_rx_ctx_t* ctx, String* out) {
+  *out = "";
   uint32_t idleMs = millis();
   while (!ctx->abortRequested) {
     if (cli.available() > 0) {
-      *out = cli.readStringUntil('\n');
-      out->trim();
-      return true;
+      int ch = cli.read();
+      if (ch < 0) continue;
+      idleMs = millis();
+      if (ch == '\n') {
+        out->trim();
+        return true;
+      }
+      if (ch != '\r' && out->length() < 64U) {
+        *out += (char)ch;
+      }
+      continue;
     }
     if (!cli.connected() || (millis() - idleMs) > 25000UL) return false;
     vTaskDelay(pdMS_TO_TICKS(1));

@@ -631,6 +631,17 @@
     let mediaRecorder = null;
     let recordedAudioChunks = [];
     let isMicRecording = false;
+    let isStartingMic = false;
+    let activeMicStream = null;
+
+    function resetTestMicButton() {
+      const btn = document.getElementById('btnRecordMicWav');
+      isMicRecording = false;
+      if (btn) {
+        btn.innerText = '🎙️ Bấm Nói (Gửi File .WAV)';
+        btn.style.background = '#991B1B';
+      }
+    }
 
     async function handlePickWavFile(input) {
       const file = input.files && input.files[0];
@@ -683,19 +694,33 @@
     async function toggleRecordWav() {
       const btn = document.getElementById('btnRecordMicWav');
       if (!isMicRecording) {
+        if (isStartingMic) return;
         if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
           alert('Trình duyệt chặn Microphone trên HTTP không bảo mật. Hãy mở qua http://localhost:5000 hoặc https:// (Pinggy), hoặc dùng nút "📁 Chọn File .WAV".');
           return;
         }
+        isStartingMic = true;
         try {
+          if (window.ProgressiveWavPlayer) window.ProgressiveWavPlayer.stop();
+          const resultAudio = document.getElementById('voiceResultAudio');
+          if (resultAudio) { try { resultAudio.pause(); } catch {} }
           const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+          activeMicStream = stream;
           recordedAudioChunks = [];
-          mediaRecorder = new MediaRecorder(stream);
-          mediaRecorder.ondataavailable = e => { if (e.data && e.data.size > 0) recordedAudioChunks.push(e.data); };
-          mediaRecorder.onstop = async () => {
-            const rawMime = mediaRecorder.mimeType || 'audio/webm';
+          const recorder = new MediaRecorder(stream);
+          mediaRecorder = recorder;
+          recorder.ondataavailable = e => { if (e.data && e.data.size > 0) recordedAudioChunks.push(e.data); };
+          recorder.onerror = () => {
+            try { stream.getTracks().forEach(t => t.stop()); } catch {}
+            activeMicStream = null;
+            resetTestMicButton();
+          };
+          recorder.onstop = async () => {
+            const rawMime = recorder.mimeType || 'audio/webm';
             const rawBlob = new Blob(recordedAudioChunks, { type: rawMime });
-            stream.getTracks().forEach(t => t.stop());
+            try { stream.getTracks().forEach(t => t.stop()); } catch {}
+            activeMicStream = null;
+            if (rawBlob.size === 0) return;
             try {
               const wavBlob = await convertBlobToPcm16kWav(rawBlob);
               await sendWavBlobToServer(wavBlob, 'audio/wav');
@@ -704,18 +729,31 @@
               await sendWavBlobToServer(rawBlob, rawMime);
             }
           };
-          mediaRecorder.start();
+          recorder.start(250);
           isMicRecording = true;
           btn.innerText = '⏹ Đang Ghi... Bấm Để Dừng & Gửi .WAV!';
           btn.style.background = '#DC2626';
         } catch (err) {
+          resetTestMicButton();
           alert('Không thể mở Microphone trình duyệt: ' + err.message);
+        } finally {
+          isStartingMic = false;
         }
       } else {
-        mediaRecorder.stop();
-        isMicRecording = false;
-        btn.innerText = '🎙️ Bấm Nói (Gửi File .WAV)';
-        btn.style.background = '#991B1B';
+        resetTestMicButton();
+        try {
+          if (mediaRecorder && mediaRecorder.state !== 'inactive') {
+            mediaRecorder.stop();
+          } else if (activeMicStream) {
+            activeMicStream.getTracks().forEach(t => t.stop());
+            activeMicStream = null;
+          }
+        } catch (err) {
+          if (activeMicStream) {
+            try { activeMicStream.getTracks().forEach(t => t.stop()); } catch {}
+            activeMicStream = null;
+          }
+        }
       }
     }
 

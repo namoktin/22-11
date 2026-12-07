@@ -352,7 +352,18 @@ function initVoiceForm() {
     };
   }
 
-  document.getElementById('btnSendVoiceQuestion').onclick = async () => {
+  const voiceInput = document.getElementById('voiceQuestionInput');
+  const btnSendVoice = document.getElementById('btnSendVoiceQuestion');
+  if (voiceInput && btnSendVoice) {
+    voiceInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && !e.shiftKey) {
+        e.preventDefault();
+        btnSendVoice.click();
+      }
+    });
+  }
+
+  btnSendVoice.onclick = async () => {
     if (window.ProgressiveWavPlayer) window.ProgressiveWavPlayer.unlock();
     const code = document.getElementById('voiceCodeSelect').value;
     const question = document.getElementById('voiceQuestionInput').value.trim();
@@ -371,6 +382,8 @@ function initVoiceForm() {
     pendingLocalAskUntil = tEnd + 15000;
     handleVoiceProcessingStart({ question });
 
+    const reqController = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const reqTimer = reqController ? setTimeout(() => reqController.abort(), 40000) : null;
     try {
       const res = await fetch('/api/hub/ask', {
         method: 'POST',
@@ -379,6 +392,7 @@ function initVoiceForm() {
           'X-Language': lockedLang,
           'X-Device-Id': browserDeviceId
         },
+        signal: reqController ? reqController.signal : undefined,
         body: JSON.stringify({
           device_id: browserDeviceId,
           code: code,
@@ -388,7 +402,7 @@ function initVoiceForm() {
         })
       });
       const data = await res.json();
-      pendingLocalAskUntil = 0;
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
       handleVoiceResponse(data);
     } catch (err) {
       if (latencyTimerInterval) {
@@ -400,12 +414,16 @@ function initVoiceForm() {
       }
       const evalElem = document.getElementById('latencyEval');
       if (evalElem) {
-        evalElem.innerText = '⚠ Mất kết nối tới Server (localhost:5000)';
+        evalElem.innerText = err.name === 'AbortError'
+          ? '⚠ Hết thời gian chờ phản hồi AI, bạn có thể thử hỏi lại'
+          : '⚠ Lỗi kết nối Server, vui lòng thử lại';
         evalElem.style.background = '#FEF2F2';
         evalElem.style.color = '#B91C1C';
       }
       alert('Lỗi gửi câu hỏi: ' + err.message + '\n(Kiểm tra lại server node server.js đã bật chưa nhé!)');
     } finally {
+      if (reqTimer) clearTimeout(reqTimer);
+      pendingLocalAskUntil = 0;
       btn.innerText = '💬 Gửi Text';
       btn.disabled = false;
     }
@@ -415,6 +433,11 @@ function initVoiceForm() {
   let mediaRecorder = null;
   let audioChunks = [];
   let isRecording = false;
+  let isStartingRecording = false;
+  let recSessionToken = 0;
+  let startedThisGesture = false;
+  let suppressNextClick = false;
+  let activePointerId = null;
   const btnMic = document.getElementById('btnRecordMicWav');
   const btnPick = document.getElementById('btnPickWavFile');
   const fileInput = document.getElementById('wavFileInput');
@@ -436,10 +459,38 @@ function initVoiceForm() {
   let recordStartTime = 0;
   let pointerDownTime = 0;
 
+  function hasLiveMicTrack(stream) {
+    if (!stream || !stream.active) return false;
+    const tracks = typeof stream.getAudioTracks === 'function' ? stream.getAudioTracks() : [];
+    return tracks.some(t => t.readyState === 'live' && t.enabled !== false);
+  }
+
+  function resetMicButtonUI(label = '🎙️ Bấm Nói (Gửi File .WAV)', bg = '#991B1B') {
+    if (!btnMic) return;
+    btnMic.innerText = label;
+    btnMic.style.background = bg;
+  }
+
+  function clearCachedMicStream() {
+    if (cachedMicStream) {
+      try { cachedMicStream.getTracks().forEach(t => t.stop()); } catch {}
+      cachedMicStream = null;
+    }
+    micAnalyser = null;
+    if (micAudioCtx) {
+      try { micAudioCtx.close().catch(() => {}); } catch {}
+      micAudioCtx = null;
+    }
+  }
+
   async function initMicStream() {
-    if (cachedMicStream && cachedMicStream.active) {
+    if (hasLiveMicTrack(cachedMicStream)) {
+      if (micAudioCtx && micAudioCtx.state === 'suspended') {
+        micAudioCtx.resume().catch(() => {});
+      }
       return cachedMicStream;
     }
+    clearCachedMicStream();
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
       if (location.protocol !== 'https:' && location.hostname !== 'localhost' && location.hostname !== '127.0.0.1') {
         const httpsUrl = 'https://34.87.63.30.sslip.io' + location.pathname + location.search;
@@ -449,22 +500,29 @@ function initVoiceForm() {
       }
       throw new Error('Trình duyệt không hỗ trợ hoặc chặn quyền truy cập Microphone.');
     }
-    cachedMicStream = await navigator.mediaDevices.getUserMedia({
+    const stream = await navigator.mediaDevices.getUserMedia({
       audio: {
         echoCancellation: true,
         noiseSuppression: true,
         autoGainControl: true
       }
     });
+    cachedMicStream = stream;
+    stream.getAudioTracks().forEach((track) => {
+      track.addEventListener('ended', () => {
+        if (cachedMicStream === stream) clearCachedMicStream();
+        if (isRecording) stopRecording();
+      });
+    });
     try {
       const AudioCtx = window.AudioContext || window.webkitAudioContext;
       micAudioCtx = new AudioCtx();
-      const source = micAudioCtx.createMediaStreamSource(cachedMicStream);
+      const source = micAudioCtx.createMediaStreamSource(stream);
       micAnalyser = micAudioCtx.createAnalyser();
       micAnalyser.fftSize = 256;
       source.connect(micAnalyser);
     } catch (e) {}
-    return cachedMicStream;
+    return stream;
   }
 
   function playMicBeepCue() {
@@ -485,27 +543,60 @@ function initVoiceForm() {
     } catch (e) {}
   }
 
+  function releaseMicPointerCapture() {
+    if (btnMic && activePointerId !== null && typeof btnMic.releasePointerCapture === 'function') {
+      try {
+        if (typeof btnMic.hasPointerCapture !== 'function' || btnMic.hasPointerCapture(activePointerId)) {
+          btnMic.releasePointerCapture(activePointerId);
+        }
+      } catch {}
+    }
+    activePointerId = null;
+    startedThisGesture = false;
+  }
+
   async function startRecording() {
-    if (isRecording) return;
+    if (isRecording || isStartingRecording) return;
+    const myToken = ++recSessionToken;
+    isStartingRecording = true;
     try {
-      btnMic.innerText = '⏳ Đang bật Microphone...';
-      btnMic.style.background = '#B45309';
+      if (window.ProgressiveWavPlayer) window.ProgressiveWavPlayer.stop();
+      if (voiceAudioPlayer) {
+        try { voiceAudioPlayer.pause(); } catch {}
+      }
+      resetMicButtonUI('⏳ Đang bật Microphone...', '#B45309');
       const stream = await initMicStream();
+      if (myToken !== recSessionToken) {
+        return;
+      }
       playMicBeepCue();
 
       audioChunks = [];
       mediaRecorder = new MediaRecorder(stream);
-      mediaRecorder.ondataavailable = e => { if (e.data && e.data.size > 0) audioChunks.push(e.data); };
-      mediaRecorder.onstop = async () => {
+      const currentRecorder = mediaRecorder;
+      currentRecorder.ondataavailable = e => { if (e.data && e.data.size > 0) audioChunks.push(e.data); };
+      currentRecorder.onerror = () => {
+        if (animVolumeFrame) { cancelAnimationFrame(animVolumeFrame); animVolumeFrame = null; }
+        isRecording = false;
+        releaseMicPointerCapture();
+        resetMicButtonUI();
+      };
+      currentRecorder.onstop = async () => {
         if (animVolumeFrame) { cancelAnimationFrame(animVolumeFrame); animVolumeFrame = null; }
         const durationMs = Date.now() - recordStartTime;
 
-        // Bỏ qua nếu bấm nhầm quá ngắn (< 300ms), không dùng alert() gây nghẽn giao diện!
-        if (durationMs < 300) {
+        // Bỏ qua nếu bấm nhầm quá ngắn (< 300ms), giữ UI sạch để hỏi lại ngay lập tức!
+        if (durationMs < 300 || audioChunks.length === 0) {
+          const evalElem = document.getElementById('latencyEval');
+          if (evalElem) {
+            evalElem.innerText = '🎙️ Nhấn hoặc giữ lâu hơn (~0.5s) để nói câu hỏi';
+            evalElem.style.background = '#F7EDE8';
+            evalElem.style.color = '#8D3B1B';
+          }
           return;
         }
 
-        const rawMime = mediaRecorder.mimeType || 'audio/webm';
+        const rawMime = currentRecorder.mimeType || 'audio/webm';
         const rawBlob = new Blob(audioChunks, { type: rawMime });
         try {
           const wavBlob = await convertBlobToPcm16kWav(rawBlob);
@@ -516,7 +607,7 @@ function initVoiceForm() {
         }
       };
 
-      mediaRecorder.start(250); // Thu liên tục mỗi 250ms
+      currentRecorder.start(250); // Thu liên tục mỗi 250ms
       isRecording = true;
       recordStartTime = Date.now();
       btnMic.style.background = '#DC2626';
@@ -539,44 +630,91 @@ function initVoiceForm() {
       updateVolIndicator();
 
     } catch (err) {
-      isRecording = false;
-      btnMic.innerText = '🎙️ Bấm Nói (Gửi File .WAV)';
-      btnMic.style.background = '#991B1B';
-      alert('Không thể mở Microphone: ' + err.message);
+      if (myToken === recSessionToken) {
+        isRecording = false;
+        releaseMicPointerCapture();
+        resetMicButtonUI();
+        alert('Không thể mở Microphone: ' + err.message);
+      }
+    } finally {
+      if (myToken === recSessionToken) {
+        isStartingRecording = false;
+      }
     }
   }
 
   function stopRecording() {
+    if (isStartingRecording && !isRecording) {
+      recSessionToken++;
+      isStartingRecording = false;
+      releaseMicPointerCapture();
+      resetMicButtonUI();
+      return;
+    }
     if (!isRecording) return;
     if (animVolumeFrame) { cancelAnimationFrame(animVolumeFrame); animVolumeFrame = null; }
-    mediaRecorder.stop();
     isRecording = false;
-    btnMic.innerText = '🎙️ Bấm Nói (Gửi File .WAV)';
-    btnMic.style.background = '#991B1B';
+    releaseMicPointerCapture();
+    resetMicButtonUI();
+    try {
+      if (mediaRecorder && mediaRecorder.state !== 'inactive') {
+        mediaRecorder.stop();
+      }
+    } catch (err) {
+      console.warn('MediaRecorder stop warning:', err.message);
+    }
   }
 
   if (btnMic) {
+    const handlePointerFinish = (e) => {
+      if (activePointerId !== null && e.pointerId !== undefined && e.pointerId !== activePointerId) {
+        return;
+      }
+      const wasStartingThis = startedThisGesture;
+      const holdDuration = Date.now() - pointerDownTime;
+      releaseMicPointerCapture();
+      if (isStartingRecording && !isRecording && wasStartingThis && (e.type === 'pointercancel' || holdDuration >= 450)) {
+        stopRecording();
+        return;
+      }
+      // Giữ >= 450ms (Push-To-Talk) hoặc bị hủy chạm ngoài nút -> nhả tay là dừng & gửi ngay
+      if (isRecording && wasStartingThis && (e.type === 'pointercancel' || holdDuration >= 450)) {
+        stopRecording();
+      }
+    };
+
+    window.addEventListener('pointerup', handlePointerFinish);
+    window.addEventListener('pointercancel', handlePointerFinish);
+
     btnMic.onpointerdown = async (e) => {
       if (window.ProgressiveWavPlayer) window.ProgressiveWavPlayer.unlock();
+      if (e.pointerType === 'mouse' && e.button !== 0) return;
       pointerDownTime = Date.now();
-      if (!isRecording) {
-        await startRecording();
+      suppressNextClick = true;
+
+      if (isRecording || isStartingRecording) {
+        startedThisGesture = false;
+        stopRecording();
+        return;
       }
+
+      startedThisGesture = true;
+      if (e.pointerId !== undefined && typeof btnMic.setPointerCapture === 'function') {
+        activePointerId = e.pointerId;
+        try { btnMic.setPointerCapture(e.pointerId); } catch {}
+      }
+      await startRecording();
     };
 
-    btnMic.onpointerup = (e) => {
-      const holdDuration = Date.now() - pointerDownTime;
-      // Nếu người dùng giữ nút lâu hơn 500ms -> Nhả tay là dừng (Push-To-Talk như bộ đàm/ESP32)
-      if (isRecording && holdDuration > 500) {
-        stopRecording();
+    btnMic.onclick = () => {
+      if (suppressNextClick) {
+        suppressNextClick = false;
+        return;
       }
-    };
-
-    btnMic.onclick = (e) => {
-      const holdDuration = Date.now() - pointerDownTime;
-      // Nếu là click nhanh lần 2 khi đang ghi âm -> Dừng lại
-      if (isRecording && holdDuration < 500 && (Date.now() - recordStartTime > 600)) {
+      if (isRecording || isStartingRecording) {
         stopRecording();
+      } else {
+        startRecording();
       }
     };
   }
@@ -641,6 +779,8 @@ async function uploadWavFileToServer(blob, contentType = 'audio/wav') {
   pendingLocalAskUntil = tEnd + 25000;
   handleVoiceProcessingStart({ question: 'Đang chuyển file .WAV lên Whisper STT...' });
 
+  const reqController = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const reqTimer = reqController ? setTimeout(() => reqController.abort(), 40000) : null;
   try {
     const res = await fetch(`/api/hub/ask?code=${encodeURIComponent(code)}&lang=${encodeURIComponent(lockedLang)}`, {
       method: 'POST',
@@ -651,15 +791,26 @@ async function uploadWavFileToServer(blob, contentType = 'audio/wav') {
         'X-Device-Id': browserDeviceId,
         'X-End-Speech-Time': tEnd.toString()
       },
+      signal: reqController ? reqController.signal : undefined,
       body: blob
     });
     const data = await res.json();
-    pendingLocalAskUntil = 0;
     if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
     handleVoiceResponse(data);
   } catch (err) {
     if (latencyTimerInterval) { clearInterval(latencyTimerInterval); latencyTimerInterval = null; }
+    const evalElem = document.getElementById('latencyEval');
+    if (evalElem) {
+      evalElem.innerText = err.name === 'AbortError'
+        ? '⚠ Hết thời gian chờ phản hồi AI, bạn có thể thử nói lại'
+        : '⚠ Lỗi gửi giọng nói, vui lòng thử lại';
+      evalElem.style.background = '#FEF2F2';
+      evalElem.style.color = '#B91C1C';
+    }
     alert('Lỗi gửi file .WAV: ' + err.message);
+  } finally {
+    if (reqTimer) clearTimeout(reqTimer);
+    pendingLocalAskUntil = 0;
   }
 }
 

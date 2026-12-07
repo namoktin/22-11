@@ -319,10 +319,12 @@ void captureAndSendMicWav() {
   if (beginServerRequest(http, url)) {
     http.addHeader("Content-Type", "audio/wav");
     http.addHeader("X-Artifact-Code", currentArtifactCode);
+    esp_task_wdt_reset();
     int code = http.POST(wavBuf, 44 + recordedBytes);
+    esp_task_wdt_reset();
     if (code == HTTP_CODE_OK) {
       String payload = http.getString();
-      DynamicJsonDocument docIn(3072);
+      DynamicJsonDocument docIn(8192);
       if (deserializeJson(docIn, payload) == DeserializationError::Ok) {
         if (docIn["beacon_rearmed"] | false) {
           activeBeaconIdx = -1;

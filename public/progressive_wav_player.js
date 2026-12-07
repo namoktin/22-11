@@ -140,6 +140,20 @@
     return out;
   }
 
+  function fallbackToAudioElement(audioElement, streamUrl, onEnded) {
+    if (!audioElement || !streamUrl) return;
+    let finished = false;
+    const finishOnce = () => {
+      if (finished) return;
+      finished = true;
+      if (typeof onEnded === 'function') onEnded();
+    };
+    audioElement.onended = finishOnce;
+    audioElement.onerror = finishOnce;
+    audioElement.src = streamUrl;
+    audioElement.play().catch(() => {});
+  }
+
   /**
    * Phát stream .WAV trực tiếp từ byte đầu tiên; tự fallback sang thẻ <audio> nếu trình duyệt chặn autoplay.
    */
@@ -167,11 +181,7 @@
 
     if (!canStreamWebAudio) {
       if (typeof onFallback === 'function') onFallback('web_audio_locked');
-      if (audioElement && streamUrl) {
-        audioElement.src = streamUrl;
-        audioElement.play().catch(() => {});
-        if (typeof onEnded === 'function') audioElement.onended = onEnded;
-      }
+      fallbackToAudioElement(audioElement, streamUrl, onEnded);
       return { mode: 'html_audio_fallback' };
     }
 
@@ -314,11 +324,7 @@
       }
       if (myRunId !== activeRunId) return { mode: 'aborted' };
       if (typeof onFallback === 'function') onFallback(err?.message || 'stream_error');
-      if (audioElement && streamUrl) {
-        audioElement.src = streamUrl;
-        audioElement.play().catch(() => {});
-        if (typeof onEnded === 'function') audioElement.onended = onEnded;
-      }
+      fallbackToAudioElement(audioElement, streamUrl, onEnded);
       return { mode: 'html_audio_fallback' };
     }
   }
